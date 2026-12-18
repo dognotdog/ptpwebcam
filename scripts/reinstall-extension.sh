@@ -6,7 +6,13 @@
 # Usage: ./scripts/reinstall-extension.sh [--reset] [--restart] [version_number]
 #   --reset    Wipe the extensions database (forces re-approval in System Settings)
 #   --restart  Skip build; just kill the app and reopen it to force extension restart
-#   version    Explicit version; default auto-increments from the installed one.
+#   version    Explicit build number (CFBundleVersion); default is one above the
+#              highest build already installed. The dotted marketing version
+#              (e.g. 2.0.2) comes from the Xcode project and is never changed.
+#
+# The build goes to build/Debug and is then copied to /Applications, because
+# macOS only activates a system extension from an app in /Applications (unless
+# SIP is off and developer mode is on). The previous app is kept in build/backup.
 
 set -euo pipefail
 
@@ -22,6 +28,10 @@ EXT_BUNDLE_ID="org.ptpwebcam.PtpWebcamApp.CameraExtension"
 EXT_PRODUCT_NAME="$EXT_BUNDLE_ID"
 EXT_BIN="$EXT_BUNDLE_ID"
 INSTALL_PATH="/Applications/PTP Webcam.app"
+BUILT_APP="$PROJECT_DIR/build/Debug/PTP Webcam.app"
+STAGING_DIR="$PROJECT_DIR/build/staging"
+BACKUP_DIR="$PROJECT_DIR/build/backup"
+EXT_PLIST_SUBPATH="Contents/Library/SystemExtensions/$EXT_PRODUCT_NAME.systemextension/Contents/Info.plist"
 TEAM_ID="ZYF8X9Z6M2"
 
 RESET=false
@@ -35,6 +45,53 @@ for arg in "$@"; do
         *)         VERSION="$arg" ;;
     esac
 done
+
+# ── Version helpers ───────────────────────────────────────────────────
+
+# Reads `systemextensionsctl list` lines on stdin and prints the build number
+# of each entry for our extension: "... <bundle id> (2.0.2/259) ..." → 259.
+ext_build_numbers() {
+    sed -nE "s|.*[[:space:]]$EXT_BUNDLE_ID \([^()/]+/([0-9]+)\).*|\1|p"
+}
+
+# One above the highest build number that is registered or in /Applications.
+# Terminated entries count too: they stay registered until the next reboot,
+# so their numbers must not be reused.
+next_build_number() {
+    local highest
+    highest=$(
+        {
+            systemextensionsctl list 2>&1 | ext_build_numbers || true
+            /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" \
+                "$INSTALL_PATH/$EXT_PLIST_SUBPATH" 2>/dev/null || true
+        } | sed -nE '/^[0-9]+$/p' | sort -n | tail -1
+    )
+    echo $(( 10#${highest:-0} + 1 ))
+}
+
+# ── Install helper: back up the installed app, put the new build in place ─
+
+# Deletes nothing: the old app moves to build/backup, and a failed attempt
+# leaves its copy in build/staging.
+install_built_app() {
+    local stamp staged backup=""
+    stamp=$(date +%Y%m%d-%H%M%S)-$$
+    staged="$STAGING_DIR/PTP Webcam $stamp.app"
+    # Copy first, so a failed copy leaves the installed app alone.
+    mkdir -p "$STAGING_DIR" "$BACKUP_DIR" || return 1
+    ditto "$BUILT_APP" "$staged" || return 1
+    if [[ -e "$INSTALL_PATH" ]]; then
+        backup="$BACKUP_DIR/PTP Webcam $stamp.app"
+        mv "$INSTALL_PATH" "$backup" || return 1
+        echo "    Previous app backed up to: $backup"
+    fi
+    if ! mv "$staged" "$INSTALL_PATH"; then
+        if [[ -n "$backup" ]]; then
+            mv "$backup" "$INSTALL_PATH" && echo "    Install failed; previous app restored."
+        fi
+        return 1
+    fi
+}
 
 # ── Shared helper: trigger CMIO enumeration + wait for process ────────
 
@@ -141,14 +198,7 @@ fi
 # ── Normal path: auto-increment version ───────────────────────────────
 
 if [[ -z "$VERSION" ]]; then
-    CURRENT=$(systemextensionsctl list 2>&1 \
-        | grep "$EXT_BUNDLE_ID" \
-        | grep -v 'terminated' \
-        | grep -o '1\.0/[0-9]*' \
-        | head -1 \
-        | cut -d/ -f2)
-    CURRENT=${CURRENT:-0}
-    VERSION=$((CURRENT + 1))
+    VERSION=$(next_build_number)
 fi
 
 echo "=== PTP Webcam Extension Reinstall ==="
@@ -162,14 +212,14 @@ if $RESET; then
     echo "[1/5] Resetting system extensions database (will require re-approval)..."
     sudo -n systemextensionsctl reset 2>&1 || { echo "    (sudo needed — run: sudo systemextensionsctl reset)"; }
 elif [[ "$TERMINATED_COUNT" -gt 4 ]]; then
-    echo "[1/5] Auto-reset: $TERMINATED_COUNT terminated entries found — resetting database..."
-    echo "      (You will need to re-approve in System Settings after this.)"
-    sudo -n systemextensionsctl reset 2>&1 || { echo "    (sudo needed — run: sudo systemextensionsctl reset)"; }
+    # Never reset automatically: it wipes every app's system extensions, not just ours.
+    echo "[1/5] ⚠️  $TERMINATED_COUNT terminated entries found. Reboot to clear them."
+    echo "      (Last resort: --reset, which removes all apps' system extensions and needs re-approval.)"
 else
     echo "[1/5] $TERMINATED_COUNT terminated entries — no reset needed."
 fi
 
-# ── 2. Stop the running app (so the build can overwrite it) ───────────
+# ── 2. Stop the running app (so it can be replaced) ───────────
 echo "[2/5] Stopping PTP Webcam..."
 killall "PTP Webcam" 2>/dev/null || true
 killall PtpWebcamAgent 2>/dev/null || true
@@ -185,6 +235,7 @@ sleep 0.3
 
 # ── 3. Build ──────────────────────────────────────────────────────────
 echo "[3/5] Building (CURRENT_PROJECT_VERSION=$VERSION)..."
+BUILD_OK=true
 BUILD_OUTPUT=$(xcodebuild \
     -project "$PROJECT" \
     -target PtpWebcamApp \
@@ -194,28 +245,37 @@ BUILD_OUTPUT=$(xcodebuild \
     CODE_SIGN_STYLE=Automatic \
     DEVELOPMENT_TEAM="$TEAM_ID" \
     CURRENT_PROJECT_VERSION="$VERSION" \
-    2>&1)
+    DEPLOYMENT_LOCATION=NO \
+    SYMROOT="$PROJECT_DIR/build" \
+    2>&1) || BUILD_OK=false
 
-if echo "$BUILD_OUTPUT" | grep -q '^\*\* BUILD SUCCEEDED'; then
+if $BUILD_OK; then
     echo "    Build succeeded."
 else
-    echo "$BUILD_OUTPUT" | grep -E 'error:' || true
-    echo "ERROR: Build failed."
+    # Show the errors, or the end of the log if no line is marked as one.
+    echo "$BUILD_OUTPUT" | grep -E 'error:' || echo "$BUILD_OUTPUT" | tail -30
+    echo "ERROR: Build failed. Nothing was installed."
+    echo "       PTP Webcam was stopped in step 2. To reopen the installed version:"
+    echo "       open \"$INSTALL_PATH\""
     exit 1
 fi
 
-# Verify the built extension has the expected version
+# Verify the built extension has the expected version before installing it
 BUILT_EXT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" \
-    "$INSTALL_PATH/Contents/Library/SystemExtensions/$EXT_PRODUCT_NAME.systemextension/Contents/Info.plist" \
-    2>/dev/null || echo "?")
+    "$BUILT_APP/$EXT_PLIST_SUBPATH" 2>/dev/null || echo "?")
 echo "    Extension bundle version in app: $BUILT_EXT_VER"
+if [[ "$BUILT_EXT_VER" != "$VERSION" ]]; then
+    echo "ERROR: $BUILT_APP has build $BUILT_EXT_VER, expected $VERSION. Not installing."
+    exit 1
+fi
 
 # Sanity-check: ensure the built binary has our expected startup string
-INIT_VER=$(strings "$INSTALL_PATH/Contents/Library/SystemExtensions/$EXT_PRODUCT_NAME.systemextension/Contents/MacOS/$EXT_PRODUCT_NAME" 2>/dev/null | grep "PtpWebcam extension started" | head -1 || echo "(not found)")
+INIT_VER=$(strings "$BUILT_APP/Contents/Library/SystemExtensions/$EXT_PRODUCT_NAME.systemextension/Contents/MacOS/$EXT_PRODUCT_NAME" 2>/dev/null | grep "PtpWebcam extension started" | head -1 || echo "(not found)")
 echo "    Binary reports: $INIT_VER"
 
-# ── 4. Open app — triggers OSSystemExtensionRequest upgrade ──────────
-echo "[4/5] Opening app (triggers extension upgrade + agent restart)..."
+# ── 4. Install + open app — triggers OSSystemExtensionRequest upgrade ──
+echo "[4/5] Installing to $INSTALL_PATH and opening it (triggers extension upgrade + agent restart)..."
+install_built_app || { echo "ERROR: Could not install to $INSTALL_PATH."; exit 1; }
 open "$INSTALL_PATH"
 
 # Wait for the extension to appear activated at the expected version
@@ -223,10 +283,8 @@ echo -n "    Waiting for systemextensionsctl to show v$VERSION activated"
 EXT_ACTIVATED=false
 for i in $(seq 1 25); do
     ACTIVE_VER=$(systemextensionsctl list 2>&1 \
-        | grep "$EXT_BUNDLE_ID" \
         | grep "activated enabled" \
-        | grep -o '1\.0/[0-9]*' \
-        | cut -d/ -f2 || true)
+        | ext_build_numbers | sort -n | tail -1 || true)
     if [[ "$ACTIVE_VER" == "$VERSION" ]]; then
         EXT_ACTIVATED=true
         break
