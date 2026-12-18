@@ -34,7 +34,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 	func request(_ request: OSSystemExtensionRequest,
 				 actionForReplacingExtension existing: OSSystemExtensionProperties,
 				 withExtension ext: OSSystemExtensionProperties) -> OSSystemExtensionRequest.ReplacementAction {
-		log.info("Upgrading camera extension \(existing.bundleVersion, privacy: .public) → \(ext.bundleVersion, privacy: .public)")
+		// sysextd asks this on every activation request, even when the
+		// installed extension is the same version as the one in our bundle.
+		// Replacing an identical extension SIGTERMs the running one (dropping
+		// any live stream) and can trip a launchd race in
+		// registerassistantservice: the new job submit fails with EINPROGRESS
+		// while the old job is still tearing down, gets treated as "already
+		// running", and the extension ends up activated with no process until
+		// reboot. So only replace on an actual version change.
+		// (reinstall-extension.sh bumps CFBundleVersion for dev builds.)
+		if existing.bundleVersion == ext.bundleVersion,
+		   existing.bundleShortVersion == ext.bundleShortVersion {
+			log.info("Camera extension \(existing.bundleShortVersion, privacy: .public)/\(existing.bundleVersion, privacy: .public) already installed — not replacing")
+			return .cancel
+		}
+		log.info("Upgrading camera extension \(existing.bundleShortVersion, privacy: .public)/\(existing.bundleVersion, privacy: .public) → \(ext.bundleShortVersion, privacy: .public)/\(ext.bundleVersion, privacy: .public)")
 		return .replace
 	}
 
@@ -62,6 +76,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 		if nsError.domain == OSSystemExtensionErrorDomain,
 		   nsError.code == OSSystemExtensionError.requestSuperseded.rawValue {
 			log.info("Extension activation request superseded by newer request (OK)")
+			return
+		}
+		// "Request canceled" is what sysextd reports after we return `.cancel`
+		// from actionForReplacingExtension because the same version is
+		// already installed and active — the expected outcome on a normal launch.
+		if nsError.domain == OSSystemExtensionErrorDomain,
+		   nsError.code == OSSystemExtensionError.requestCanceled.rawValue {
+			log.info("Extension activation skipped: same version already active (OK)")
 			return
 		}
 		log.error("Camera extension activation failed: \(error.localizedDescription, privacy: .public)")
