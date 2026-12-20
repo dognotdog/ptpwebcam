@@ -129,8 +129,12 @@ final class UsbNikonCamera: UsbPtpCameraBase {
     /// Z-series cameras: use GetLiveViewImageEx (0x9428). Set in `performVendorConnect`.
     private var usesLvEx = false
 
-    /// Count of consecutive NOTLIVEVIEW responses — used to give up after repeated restarts.
+    /// Count of NOTLIVEVIEW responses since live view started or since the
+    /// last good frame — used to give up after repeated restarts.
     private var notLiveViewCount = 0
+
+    /// STOP/START restarts allowed before giving up on NOTLIVEVIEW.
+    private static let maxNotLiveViewRestarts = 2
 
     init(transport: UsbPtpTransport) {
         self.headerLen = nikonLvHeaderLen[transport.productId] ?? 384
@@ -224,23 +228,72 @@ final class UsbNikonCamera: UsbPtpCameraBase {
         return result
     }
 
+    /// Nikon `LiveViewProhibitCondition` (0xD1A4) bits, as decoded by
+    /// libgphoto2 (camlibs/ptp2/library.c, camera_capture_preview), in
+    /// libgphoto2's "decreasing order of possibility".
+    private static let prohibitReasons: [(mask: UInt32, reason: String)] = [
+        (1 << 8,  "battery exhausted"),
+        (1 << 17, "temperature too high"),
+        (1 << 9,  "TTL error"),
+        (1 << 22, "in mirror-up operation"),
+        (1 << 5,  "minimum aperture warning"),
+        (1 << 15, "processing of shooting operation"),
+        (1 << 2,  "sequence error"),
+        (1 << 31, "exposure mode is not P/A/S/M"),
+        (1 << 21, "bulb warning"),
+        (1 << 20, "card unformatted"),
+        (1 << 19, "card error"),
+        (1 << 18, "card protected"),
+        (1 << 14, "recording destination is card, but no card or card protected"),
+        (1 << 12, "pending unretrieved SDRAM image"),
+        (1 << 4,  "shutter button fully pressed"),
+        (1 << 24, "lens is retracting"),
+    ]
+
     /// Decode Nikon's `LiveViewProhibitCondition` (0xD1A4) bitfield into a
-    /// human-readable summary for the log. Bits are best-effort — different
-    /// Nikon bodies use slightly different encodings.
+    /// human-readable summary. Bits not in libgphoto2's table are reported
+    /// as raw hex rather than guessed at.
     private func describeProhibitBits(_ bits: UInt32) -> String {
         var parts: [String] = []
-        if bits & 0x0001 != 0 { parts.append("aperture/lens") }
-        if bits & 0x0002 != 0 { parts.append("battery low") }
-        if bits & 0x0004 != 0 { parts.append("card/sequence") }
-        if bits & 0x0008 != 0 { parts.append("mirror up") }
-        if bits & 0x0010 != 0 { parts.append("processing") }
-        if bits & 0x0020 != 0 { parts.append("mode U1/U2/U3") }
-        if bits & 0x0040 != 0 { parts.append("temperature") }
-        if bits & 0x0080 != 0 { parts.append("card protect") }
-        if bits & 0x0100 != 0 { parts.append("no card") }
-        if bits & 0x0200 != 0 { parts.append("mode") }
-        if parts.isEmpty { parts.append("unknown") }
+        var known: UInt32 = 0
+        for entry in Self.prohibitReasons where bits & entry.mask != 0 {
+            parts.append(entry.reason)
+            known |= entry.mask
+        }
+        let unknown = bits & ~known
+        if unknown != 0 { parts.append("unknown bits 0x\(String(unknown, radix: 16))") }
+        if parts.isEmpty { parts.append("none") }
         return parts.joined(separator: ", ")
+    }
+
+    /// User-facing hint for a live view refusal, matched to the reported
+    /// prohibit bits instead of a generic SD-card/mode-dial checklist.
+    private func prohibitHint(_ bits: UInt32) -> String {
+        // Battery first: a flat battery also sets the sequence-error bit,
+        // and power-cycling a camera with a flat battery does not help.
+        if bits & (1 << 8) != 0 {
+            return "The camera battery is exhausted. Charge or replace it, or use a mains adapter."
+        }
+        if bits & (1 << 2) != 0 {
+            return "The camera reported a command sequence error. Turn the camera off and back on to clear it."
+        }
+        if bits & ((1 << 18) | (1 << 19) | (1 << 20) | (1 << 14)) != 0 {
+            return "Check the memory card in the camera."
+        }
+        if bits & (1 << 31) != 0 {
+            return "Set the mode dial to P, A, S or M."
+        }
+        return "Check the camera's mode dial, memory card and battery."
+    }
+
+    /// Fault-level snapshot of the camera's own view of live view, for
+    /// diagnosing refusals and unexpected NOTLIVEVIEW drops.
+    private func logLiveViewState(_ context: String) {
+        let status = getDevicePropDesc(UInt32(PTP_PROP_NIKON_LV_STATUS))?.value.uint32Value
+        let prohibit = getDevicePropDesc(0xD1A4)?.value.uint32Value
+        let statusText = status.map { String($0) } ?? "unreadable"
+        let prohibitText = prohibit.map { "0x\(String($0, radix: 16)) (\(describeProhibitBits($0)))" } ?? "unreadable"
+        cameraLog.fault("LV state [\(context, privacy: .public)]: LiveViewStatus=\(statusText, privacy: .public) prohibit=\(prohibitText, privacy: .public)")
     }
 
     private func discoverSingleProperty(_ propId: UInt16) -> UsbCameraProperty? {
@@ -291,11 +344,14 @@ final class UsbNikonCamera: UsbPtpCameraBase {
         // and leave the CMIO client with a black preview.
         if startCode != PTP_RSP_OK && prohibitBits != 0 {
             cameraLog.fault("aborting live view: prohibit=0x\(String(prohibitBits, radix:16), privacy: .public) and STARTLIVEVIEW=0x\(String(startCode, radix:16), privacy: .public). Check SD card / mode dial / battery / playback state.")
-            liveViewStartError = "Nikon refused live view: \(describeProhibitBits(prohibitBits)). Check the SD card, mode dial, battery, and that the camera isn't in playback mode."
+            liveViewStartError = "Nikon refused live view: \(describeProhibitBits(prohibitBits)). \(prohibitHint(prohibitBits))"
             return false
         }
 
-        waitForDeviceReady()
+        waitForDeviceReady(context: "after STARTLIVEVIEW")
+        if startCode == PTP_RSP_OK {
+            logLiveViewState("after STARTLIVEVIEW ready")
+        }
         notLiveViewCount = 0
         // Return value is the camera-side answer ("did STARTLIVEVIEW
         // succeed?"), NOT the user-intent answer. If STARTLIVEVIEW
@@ -380,22 +436,39 @@ final class UsbNikonCamera: UsbPtpCameraBase {
         cameraLog.warning("mirror settle timeout after \(polls, privacy: .public) polls — proceeding anyway")
     }
 
-    private func waitForDeviceReady() {
+    /// Polls DeviceReady until OK (or ~3 s). Every response code other than
+    /// OK/DeviceBusy is logged at fault level: libgphoto2 treats a non-busy
+    /// DeviceReady error after STARTLIVEVIEW as the reason live view failed,
+    /// so these codes are the camera's own explanation and must survive in
+    /// the unified log.
+    private func waitForDeviceReady(context: String) {
+        var polls = 0
+        var lastLoggedCode: UInt16?
         for _ in 0..<30 {
-            if stopLv || closing { return }
+            if stopLv || closing {
+                cameraLog.fault("DEVICEREADY [\(context, privacy: .public)]: abandoned after \(polls, privacy: .public) poll(s) — stop requested")
+                return
+            }
             Thread.sleep(forTimeInterval: 0.1)
+            polls += 1
             do {
                 let (_, rsp) = try transport.sendPtpCommand(
                     transport.buildCommand(code: PTP_CMD_NIKON_DEVICEREADY))
-                if transport.responseCode(from: rsp) == PTP_RSP_OK {
-                    cameraLog.info("camera ready"); return
+                let code = transport.responseCode(from: rsp)
+                if code == PTP_RSP_OK {
+                    cameraLog.fault("DEVICEREADY [\(context, privacy: .public)]: ready after \(polls, privacy: .public) poll(s)")
+                    return
+                }
+                if code != PTP_RSP_DEVICEBUSY && code != lastLoggedCode {
+                    cameraLog.fault("DEVICEREADY [\(context, privacy: .public)]: poll \(polls, privacy: .public) returned 0x\(String(code, radix: 16), privacy: .public)")
+                    lastLoggedCode = code
                 }
             } catch {
-                cameraLog.info("DEVICEREADY unsupported or error — proceeding")
+                cameraLog.fault("DEVICEREADY [\(context, privacy: .public)]: transport error after \(polls, privacy: .public) poll(s): \(String(describing: error), privacy: .public) — proceeding")
                 return
             }
         }
-        cameraLog.warning("device never became ready, proceeding anyway")
+        cameraLog.fault("DEVICEREADY [\(context, privacy: .public)]: never ready after \(polls, privacy: .public) polls, proceeding anyway")
     }
 
     // MARK: - Frame fetch
@@ -409,8 +482,13 @@ final class UsbNikonCamera: UsbPtpCameraBase {
 
         if rspCode == PTP_RSP_NIKON_NOTLIVEVIEW {
             notLiveViewCount += 1
-            if notLiveViewCount > 20 {
-                cameraLog.fault("NOTLIVEVIEW after \(self.notLiveViewCount, privacy: .public) restarts — giving up")
+            logLiveViewState("NOTLIVEVIEW #\(notLiveViewCount)")
+            // Keep the restart budget small: hammering STOP/START on a body
+            // that keeps dropping out of live view drives Nikons (seen on a
+            // D800) into a latched "sequence error" (0xD1A4 bit 2) that only
+            // a power cycle clears.
+            if notLiveViewCount > Self.maxNotLiveViewRestarts {
+                cameraLog.fault("NOTLIVEVIEW after \(self.notLiveViewCount - 1, privacy: .public) restart(s) — giving up")
                 // `stopLv` is now a computed property derived
                 // from the state machine; bail via the
                 // force-stop latch so the loop exits cleanly
@@ -426,6 +504,10 @@ final class UsbNikonCamera: UsbPtpCameraBase {
 
         if let data = inData, data.count > lvHeaderLen {
             if let jpeg = extractJpegFromLiveViewData(data) {
+                // A good frame means live view is really running: an
+                // occasional NOTLIVEVIEW later in a long session gets the
+                // full restart budget again.
+                notLiveViewCount = 0
                 return jpeg
             }
             cameraLog.fault("no JPEG found in \(data.count, privacy: .public)B frame")
@@ -458,14 +540,14 @@ final class UsbNikonCamera: UsbPtpCameraBase {
         do {
             let (_, rsp) = try transport.sendPtpCommand(
                 transport.buildCommand(code: PTP_CMD_NIKON_STARTLIVEVIEW))
-            cameraLog.info("restart STARTLIVEVIEW code=0x\(String(self.transport.responseCode(from: rsp), radix:16), privacy: .public)")
+            cameraLog.fault("restart STARTLIVEVIEW code=0x\(String(self.transport.responseCode(from: rsp), radix:16), privacy: .public)")
             // Don't short-circuit `waitForDeviceReady` on stopLv
             // here — letting it complete means the camera is in
             // a known-good state when the outer shutdown
             // transition runs and issues its STOPLIVEVIEW.
             // (`waitForDeviceReady` still has its own bounded
             // timeout, so this won't hang.)
-            waitForDeviceReady()
+            waitForDeviceReady(context: "after restart STARTLIVEVIEW")
         } catch {
             cameraLog.error("restart error: \(String(describing: error), privacy: .public)")
         }
@@ -477,7 +559,14 @@ final class UsbNikonCamera: UsbPtpCameraBase {
         while let eventData = transport.readInterruptEvent(timeout: 0.01) {
             guard eventData.count >= 16 else { continue }
             let eventCode = eventData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: UInt16.self) }
-            guard eventCode == PTP_EVENT_DEVICEPROPCHANGED else { continue }
+            guard eventCode == PTP_EVENT_DEVICEPROPCHANGED else {
+                // Other events (capture complete, object added, Nikon
+                // vendor events…) aren't acted on, but they can explain
+                // why the body left live view, so keep them in the log.
+                let param1 = eventData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }
+                cameraLog.fault("event 0x\(String(eventCode, radix:16), privacy: .public) param1=0x\(String(param1, radix:16), privacy: .public)")
+                continue
+            }
             let propId16 = eventData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt16.self) }
             cameraLog.fault("DEVICEPROPCHANGED 0x\(String(propId16, radix:16), privacy: .public)")
             if let prop = discoverSingleProperty(propId16) {
