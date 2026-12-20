@@ -1796,13 +1796,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Menu action for the "⚠ Camera busy — held by X — click to release"
-    /// row. Opens a confirmation NSAlert listing every app the agent has
-    /// identified as blocking ANY currently-affected camera (not just the
-    /// one the user clicked through), and on confirm terminates all of
-    /// them and retries the claim for every camera whose blockingApps
-    /// included any of the terminated bundles. The set-based handling is
-    /// what fixes the multi-camera case — if a single Preview holds two
-    /// cameras hostage, one click cleans both up.
+    /// row. Shows (or refreshes) the modeless blocker panel listing every
+    /// app the agent has identified as blocking ANY currently-affected
+    /// camera (not just the one the user clicked through). The panel is
+    /// purely informative — the user quits the holder apps themselves;
+    /// `handleAppTerminated(_:)` observes each quit, refreshes the panel,
+    /// and retries the claim for every camera whose blockingApps included
+    /// a terminated bundle. The set-based handling is what fixes the
+    /// multi-camera case — if a single Preview holds two cameras hostage,
+    /// quitting it cleans both up. (See the comment in the body for why we
+    /// can't terminate the holders programmatically.)
     @objc private func promptReleaseBlockedCameraAction(_ sender: NSMenuItem) {
         guard let cameraId = sender.representedObject as? String else { return }
         // We could try to send `quit` Apple Events from here, but every

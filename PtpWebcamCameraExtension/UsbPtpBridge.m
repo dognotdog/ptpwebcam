@@ -19,23 +19,32 @@
 // `[UsbPtpBridge usesAgentKill]` / `[UsbPtpBridge usesIOUSBHostSeize]`
 // so all behaviour comes from this one flag.
 //
-//   PLAIN — Plain `USBInterfaceOpen` (no seize, no kill). Fails
-//           immediately with kIOReturnExclusiveAccess if ptpcamerad
-//           has the device. Use this to deterministically exercise the
-//           "camera busy — held by X" menu UI without having to set up
-//           Preview-first / replug timing tricks.
+//   PLAIN — Plain `USBInterfaceOpen` (no seize, no kill). THE PRODUCTION
+//           MODE and the only App-Store-compatible one. Fails immediately
+//           with kIOReturnExclusiveAccess if ptpcamerad has the device;
+//           the extension publishes "camera busy — held by X", the agent
+//           shows an informative panel listing the holder apps, and the
+//           claim retries automatically once the user quits them
+//           (NSWorkspace termination observer in the agent).
 //   SEIZE — IOUSBHost `DeviceSeize` pass + IOUSBLib `USBDeviceOpenSeize`
-//           + `USBInterfaceOpenSeize`. Agent kill of ptpcamerad is NOT
-//           triggered. Sandbox-friendly path being debugged for
-//           App Store distribution.
+//           + `USBInterfaceOpenSeize`. DOES NOT WORK: ptpcamerad never
+//           voluntarily releases the device — it ignores all kernel-level
+//           eviction messages once settled — and the IOUSBHost
+//           DeviceCapture path that would force it needs the managed
+//           `com.apple.vm.device-access` entitlement, which has no public
+//           request path. Kept as reference only.
 //   KILL  — IOUSBLib `USBDeviceOpenSeize` + `USBInterfaceOpenSeize`
 //           (no IOUSBHost seize), and the extension posts
-//           `kDarwinNeedUsbAccess` so the agent kills ptpcamerad. This
-//           is the current production-working path; requires the agent
-//           to be unsandboxed.
+//           `kDarwinNeedUsbAccess` so the agent SIGKILLs ptpcamerad.
+//           Legacy path, NOT App-Store-compatible: the cross-UID `kill()`
+//           is blocked by App Sandbox (EPERM), so the agent must be
+//           unsandboxed — if you re-enable this mode, flip
+//           `com.apple.security.app-sandbox` to false in
+//           PtpCameraAgent.entitlements.
 //
 // Toggling: edit the `PTPWEBCAM_USB_OPEN_MODE` default below or define
 // via Xcode build setting GCC_PREPROCESSOR_DEFINITIONS=PTPWEBCAM_USB_OPEN_MODE=N.
+// The default (and shipping configuration) is PLAIN.
 #define PTPWEBCAM_USB_OPEN_MODE_PLAIN 0
 #define PTPWEBCAM_USB_OPEN_MODE_SEIZE 1
 #define PTPWEBCAM_USB_OPEN_MODE_KILL  2

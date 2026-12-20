@@ -2,20 +2,22 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Sandboxed. This pairs with PTPWEBCAM_USB_OPEN_MODE = PLAIN (or
-	     SEIZE) in UsbPtpBridge.m. In PLAIN mode the extension does not
+	<!-- Sandboxed. This pairs with PTPWEBCAM_USB_OPEN_MODE = PLAIN in
+	     UsbPtpBridge.m — the production mode and the only
+	     App-Store-compatible one. In PLAIN mode the extension does not
 	     ask the agent to kill ptpcamerad — instead, when the USB open
-	     fails with kIOReturnExclusiveAccess, the agent surfaces a
-	     "Camera busy — held by X" menu item that calls
-	     NSRunningApplication.terminate() on the offending app. That API
-	     is sandbox-allowed for same-user GUI apps.
+	     fails with kIOReturnExclusiveAccess, the agent shows a purely
+	     informative "Camera busy — held by X" panel (see the
+	     automation.apple-events note below for why we don't terminate
+	     the holders ourselves).
 
 	     If you switch the bridge to PTPWEBCAM_USB_OPEN_MODE = KILL,
 	     this entitlement must flip to `false` — the cross-UID
 	     `kill(ptpcamerad)` path the agent uses in KILL mode is blocked
-	     by App Sandbox (EPERM). KILL mode is the legacy production path
-	     that pre-dates the busy-diagnostic UI; new App Store builds
-	     should use PLAIN. -->
+	     by App Sandbox (EPERM). KILL is a legacy path that pre-dates
+	     the busy-diagnostic UI and is not App-Store-compatible. SEIZE
+	     doesn't work at all (ptpcamerad never releases the device and
+	     com.apple.vm.device-access isn't obtainable). -->
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
 
