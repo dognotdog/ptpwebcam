@@ -43,8 +43,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 		// running", and the extension ends up activated with no process until
 		// reboot. So only replace on an actual version change.
 		// (reinstall-extension.sh bumps CFBundleVersion for dev builds.)
+		existingExtensionEnabled = existing.isEnabled
 		if existing.bundleVersion == ext.bundleVersion,
 		   existing.bundleShortVersion == ext.bundleShortVersion {
+			// Except when the same version is activated but not running
+			// (see `checkExtensionStarted`): then replacing it is the
+			// only way to start it short of a reboot.
+			if forceSameVersionReplace {
+				log.notice("Camera extension \(existing.bundleShortVersion, privacy: .public)/\(existing.bundleVersion, privacy: .public) is not running — replacing it with the same version")
+				return .replace
+			}
 			log.info("Camera extension \(existing.bundleShortVersion, privacy: .public)/\(existing.bundleVersion, privacy: .public) already installed — not replacing")
 			return .cancel
 		}
@@ -54,6 +62,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 
 	func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
 		log.warning("Camera extension needs user approval in System Settings")
+		extensionActivationNeedsUser = true
 		DispatchQueue.main.async { self.showApprovalNeededAlert() }
 	}
 
@@ -62,8 +71,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 		switch result {
 		case .completed:
 			log.info("Camera extension activated successfully")
+			// A replacement (or first install) starts a new process.
+			forceSameVersionReplace = false
+			checkExtensionStarted(newProcessSince: activationSubmittedAt)
 		case .willCompleteAfterReboot:
 			log.warning("Camera extension activation will complete after reboot (dirty system extension database)")
+			extensionActivationNeedsUser = true
 			DispatchQueue.main.async { self.showRebootRequiredAlert() }
 		@unknown default:
 			log.error("Camera extension finished with unknown result \(result.rawValue, privacy: .public)")
@@ -84,8 +97,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 		if nsError.domain == OSSystemExtensionErrorDomain,
 		   nsError.code == OSSystemExtensionError.requestCanceled.rawValue {
 			log.info("Extension activation skipped: same version already active (OK)")
+			// Already active is not the same as running: check.
+			checkExtensionStarted(newProcessSince: nil)
 			return
 		}
+		forceSameVersionReplace = false
 		log.error("Camera extension activation failed: \(error.localizedDescription, privacy: .public)")
 		DispatchQueue.main.async { self.showActivationFailedAlert(error: error) }
 	}
@@ -266,8 +282,119 @@ func openPreview(cameraName: String) {
 		let activationRequest = OSSystemExtensionRequest.activationRequest(
 			forExtensionWithIdentifier: extensionIdentifier, queue: .main)
 		activationRequest.delegate = self
+		activationSubmittedAt = UInt64(Date().timeIntervalSince1970)
 		OSSystemExtensionManager.shared.submitRequest(activationRequest)
 		log.info("Submitted camera extension activation request")
+	}
+
+	// MARK: - Extension start check
+	//
+	// sysextd can report an activation as done while the extension
+	// process never starts. At the 261 install on 21 Dec 2026, sysextd
+	// moved 2.0.2/261 to activated_enabled at 17:52:16.146, but
+	// registerassistantservice's launchd submit had failed at 17:52:16.141
+	// ("submit failed with error 37: Operation already in progress",
+	// "extension is already running") while the 259 process was still
+	// being removed; no 261 process ever started. A later version bump
+	// (262 at 17:56:21) or a reboot was the only way out.
+	//
+	// So after an activation, check the extension's heartbeat. After
+	// .completed it must come from a process started since the request
+	// was submitted (kDarwinExtensionInstanceSlot); after "same version
+	// already active" any fresh heartbeat will do. Without one, submit
+	// the activation again and let `actionForReplacingExtension` replace
+	// the same version, at most `maxActivationRetries` times, then tell
+	// the user. Nothing is retried while approval or a reboot is pending,
+	// or when the user turned the extension off.
+	//
+	// Not tested on a wedged system: whether a same-version replace starts
+	// the process there is not known. It does run the remove-then-submit
+	// sequence that a version bump runs.
+
+	private var activationSubmittedAt: UInt64 = 0
+	private var forceSameVersionReplace = false
+	private var activationRetries = 0
+	private let maxActivationRetries = 2
+	/// Seconds to wait before each retry; grows with every retry.
+	private let activationRetryDelays: [TimeInterval] = [3, 15]
+	private var extensionActivationNeedsUser = false
+	/// `isEnabled` of the installed extension, as sysextd reported it
+	/// when asked whether to replace it. False when the user turned the
+	/// extension off.
+	private var existingExtensionEnabled = true
+	/// The extension's new process starts about 0.6 s after sysextd marks it
+	/// activated_enabled (0.57–0.69 s at the 262, 263, 264 and 266 installs
+	/// on 21 Dec 2026), and its heartbeat is written at start and every
+	/// 2 s. Ten seconds leaves room for a slow machine.
+	private let extensionStartTimeout: TimeInterval = 10
+	/// A heartbeat older than this counts as missing (as in MainWindowView).
+	private let extensionHeartbeatStale: UInt64 = 5
+	private var extHeartbeatCheckToken: Int32 = 0
+	private var extInstanceCheckToken: Int32 = 0
+	private var extensionCheckGeneration = 0
+
+	/// True if the extension's heartbeat is fresh and, if `since` is
+	/// given, it comes from a process that started at or after `since`.
+	private func extensionRunning(newProcessSince since: UInt64?) -> Bool {
+		if extHeartbeatCheckToken == 0 {
+			darwin_notify_register_check(kDarwinExtensionHeartbeatSlot, &extHeartbeatCheckToken)
+			darwin_notify_register_check(kDarwinExtensionInstanceSlot, &extInstanceCheckToken)
+		}
+		var heartbeat: UInt64 = 0
+		var instance: UInt64 = 0
+		darwin_notify_get_state(extHeartbeatCheckToken, &heartbeat)
+		darwin_notify_get_state(extInstanceCheckToken, &instance)
+		let now = UInt64(Date().timeIntervalSince1970)
+		guard heartbeat != 0, now <= heartbeat + extensionHeartbeatStale else { return false }
+		guard let since else { return true }
+		return instance >> 32 >= since
+	}
+
+	private func checkExtensionStarted(newProcessSince since: UInt64?) {
+		extensionCheckGeneration += 1
+		let generation = extensionCheckGeneration
+		if since == nil {
+			// An idle extension may have been ended by macOS under memory
+			// pressure; asking for the camera list starts it again.
+			// (Same device types as CameraPreviewWindowController.)
+			var deviceTypes: [AVCaptureDevice.DeviceType] = [.externalUnknown]
+			if #available(macOS 14.0, *) { deviceTypes.append(.external) }
+			_ = AVCaptureDevice.DiscoverySession(deviceTypes: deviceTypes, mediaType: .video,
+			                                     position: .unspecified).devices
+		}
+		let deadline = Date().addingTimeInterval(extensionStartTimeout)
+		func poll() {
+			guard generation == extensionCheckGeneration else { return }
+			if extensionActivationNeedsUser || !existingExtensionEnabled {
+				log.notice("Extension start check skipped: approval or reboot pending, or extension turned off")
+				return
+			}
+			if extensionRunning(newProcessSince: since) {
+				if activationRetries > 0 {
+					log.notice("Camera extension is running after \(self.activationRetries, privacy: .public) activation retr(ies)")
+				}
+				activationRetries = 0
+				return
+			}
+			if Date() < deadline {
+				DispatchQueue.main.asyncAfter(deadline: .now() + 1) { poll() }
+				return
+			}
+			guard activationRetries < maxActivationRetries else {
+				log.error("Camera extension activated but not running after \(self.activationRetries, privacy: .public) retries — giving up")
+				showExtensionNotRunningAlert()
+				return
+			}
+			let delay = activationRetryDelays[min(activationRetries, activationRetryDelays.count - 1)]
+			activationRetries += 1
+			log.error("Camera extension activated but not running — activating again in \(delay, privacy: .public) s (retry \(self.activationRetries, privacy: .public)/\(self.maxActivationRetries, privacy: .public))")
+			DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+				guard let self, generation == self.extensionCheckGeneration else { return }
+				self.forceSameVersionReplace = true
+				self.activateExtension()
+			}
+		}
+		poll()
 	}
 
 	// MARK: - Camera Agent Lifecycle
@@ -361,6 +488,15 @@ func openPreview(cameraName: String) {
 		let alert = NSAlert()
 		alert.messageText = "Restart Required"
 		alert.informativeText = "A restart is needed to complete the camera extension upgrade. Please save your work and restart your Mac."
+		alert.alertStyle = .warning
+		alert.addButton(withTitle: "OK")
+		alert.runModal()
+	}
+
+	private func showExtensionNotRunningAlert() {
+		let alert = NSAlert()
+		alert.messageText = "Camera Extension Not Running"
+		alert.informativeText = "macOS reports the PTP Webcam camera extension as active, but did not start it, also after trying again. Restarting your Mac starts it."
 		alert.alertStyle = .warning
 		alert.addButton(withTitle: "OK")
 		alert.runModal()
