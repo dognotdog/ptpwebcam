@@ -88,12 +88,16 @@ The tables below list what features are supported with which camera models. Valu
 | D810 / D810A  | 640x480        | YES (Photography Mode) | YES                 | YES              |
 | D850          | 1024x768       | YES (Photography Mode) | YES                 | YES              |
 | Z5            | 1024x768       | (YES)                  | ?                   | ?                |
+| Z5 II         | ?              | ?                      | ?                   | ?                |
+| Z5IIC         | ?              | ?                      | ?                   | ?                |
 | Z6            | 1024x768       | (YES)                  | ?                   | ?                |
 | Z6 II         | 1024x768       | (YES)                  | ?                   | ?                |
+| Z6 III        | ?              | ?                      | ?                   | ?                |
 | Z7            | 1024x768       | (YES)                  | ?                   | ?                |
 | Z7 II         | 1024x768       | (YES)                  | ?                   | ?                |
 | Z8            | 1024x768       | YES (Photography Mode) | YES                 | YES              |
 | Z9            | 1024x768       | (YES)                  | ?                   | ?                |
+| Zf            | ?              | ?                      | ?                   | ?                |
 
 #### Notes
 
@@ -125,7 +129,10 @@ The tables below list what features are supported with which camera models. Valu
 | D7100         | 640x480        | NO                     | (YES)               | (YES)                         |
 | D7200         | 640x480        | NO                     | (YES)               | (YES)                         |
 | D7500         | 1024x768       | YES (Photography Mode) | (YES)               | (YES)                         |
+| Z30           | ?              | ?                      | ?                   | ?                             |
 | Z50           | 1024x768       | (YES)                  | ?                   | ?                             |
+| Z50 II        | ?              | ?                      | ?                   | ?                             |
+| Zfc           | ?              | ?                      | ?                   | ?                             |
 
 #### Notes
 
