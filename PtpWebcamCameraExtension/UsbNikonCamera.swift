@@ -65,7 +65,10 @@ private let PTP_PROP_NIKON_LV_MOVIE_MODE_OR_LV_IMAGE_SIZE: UInt16 = 0xD1AC
 // Nikon DSLR USB product IDs: the D models and the Df in the Nikon table of
 // PtpCameraAgent/SupportedCameras.swift (0x041A to 0x0441, and 0x0445 D3500,
 // 0x0446 D780, 0x0447 D6), all also in libgphoto2's camera list
-// (camlibs/ptp2/library.c). ChangeCameraMode(1) is not sent to these.
+// (camlibs/ptp2/library.c), plus 0x0424 D3000. The D3000 has no live view
+// and is not in that table any more, but stays here so that a connected
+// D3000 is not sent ChangeCameraMode(1) either. ChangeCameraMode(1) is not
+// sent to these.
 // It is a DSLR list and not a Z list so that Nikon bodies newer than any
 // list (Z5II, ZR, Z5IIC and Z70 came out in 2025 and 2026) keep getting
 // ChangeCameraMode(1), as every Nikon listing 0x90C2 did in 3a7a645.

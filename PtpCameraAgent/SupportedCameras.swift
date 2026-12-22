@@ -81,7 +81,6 @@ enum PtpKnownCameras {
             (0x041A, "D300", false), (0x041C, "D3", true),
             (0x0420, "D3X", false),  (0x0421, "D90", true),
             (0x0422, "D700", false), (0x0423, "D5000", false),
-            (0x0424, "D3000", false),
             (0x0425, "D300S", false),(0x0426, "D3S", false),
             (0x0427, "D3100", false),
             (0x0428, "D7000", true), (0x0429, "D5100", true),
