@@ -352,6 +352,17 @@ final class UsbNikonCamera: UsbPtpCameraBase {
     /// card) and 14 (destination is the card, but no card or protected).
     private static let cardProhibitBits: UInt32 = (1 << 0) | (1 << 14)
 
+    /// Prohibit bits that don't end live view for good on NOTLIVEVIEW:
+    /// with only these set, the camera gets the same STOP/START restarts
+    /// (`maxNotLiveViewRestarts`) as a drop with no reason. Names from
+    /// libgphoto2 (library.c, LiveViewProhibitCondition): 4 shutter button
+    /// fully pressed, 15 processing of shooting operation, 22 in mirror-up
+    /// operation, 24 lens is retracting. Döme's choice (22 Dec 2026); bit
+    /// 17 (temperature too high) is left out because it probably takes
+    /// longer to clear. No source says whether or when these bits clear,
+    /// and this has not been tested on a camera.
+    private static let restartableProhibitBits: UInt32 = (1 << 4) | (1 << 15) | (1 << 22) | (1 << 24)
+
     /// Log BatteryLevel (0x5001) once per live view session, after the
     /// first frame, if the camera lists the property. A read only. It is
     /// kept out of the commands before STARTLIVEVIEW so that the start
@@ -682,9 +693,11 @@ final class UsbNikonCamera: UsbPtpCameraBase {
             notLiveViewCount += 1
             let state = logLiveViewState("NOTLIVEVIEW #\(notLiveViewCount)")
             // 0xD1A4 reports a reason live view can't run: give up now
-            // with that reason, without another STOP/START pair. The
+            // with that reason, without another STOP/START pair, unless
+            // every bit set is in `restartableProhibitBits`. The
             // shutdown transition then sends one STOPLIVEVIEW.
-            if let bits = state.prohibit, bits != 0 {
+            let bits = state.prohibit ?? 0
+            if bits & ~Self.restartableProhibitBits != 0 {
                 cameraLog.fault("NOTLIVEVIEW with prohibit=0x\(String(bits, radix: 16), privacy: .public) — giving up without restart")
                 setLvForceStop("NOTLIVEVIEW with prohibit bits set",
                                gaveUpMessage: "Nikon refused live view: \(describeProhibitBits(bits)). \(prohibitHint(bits))")
@@ -696,7 +709,7 @@ final class UsbNikonCamera: UsbPtpCameraBase {
             // gone after the camera was switched off and on. What sets the
             // bit is not known (see `prohibitHint`).
             if notLiveViewCount > Self.maxNotLiveViewRestarts {
-                cameraLog.fault("NOTLIVEVIEW after \(self.notLiveViewCount - 1, privacy: .public) restart(s) — giving up")
+                cameraLog.fault("NOTLIVEVIEW after \(self.notLiveViewCount - 1, privacy: .public) restart(s), prohibit=0x\(String(bits, radix: 16), privacy: .public) — giving up")
                 // `stopLv` is now a computed property derived
                 // from the state machine; bail via the
                 // force-stop latch so the loop exits cleanly
@@ -704,11 +717,13 @@ final class UsbNikonCamera: UsbPtpCameraBase {
                 // (issues STOPLIVEVIEW + polls the mirror down).
                 // The message keeps the driver from starting live view
                 // again by itself, which would reset the budget.
+                // With a restartable bit still set, name it.
+                let reason = bits != 0 ? " (\(describeProhibitBits(bits)))" : ""
                 setLvForceStop("NOTLIVEVIEW retry budget exhausted",
-                               gaveUpMessage: "Nikon: the camera keeps leaving live view. PTP Webcam stopped after \(Self.maxNotLiveViewRestarts) restarts. Close and reopen the preview to try again.")
+                               gaveUpMessage: "Nikon: the camera keeps leaving live view\(reason). PTP Webcam stopped after \(Self.maxNotLiveViewRestarts) restarts. Close and reopen the preview to try again.")
                 return nil
             }
-            cameraLog.fault("NOTLIVEVIEW — restarting (\(self.notLiveViewCount, privacy: .public))")
+            cameraLog.fault("NOTLIVEVIEW prohibit=0x\(String(bits, radix: 16), privacy: .public) (\(self.describeProhibitBits(bits), privacy: .public)) — restarting (\(self.notLiveViewCount, privacy: .public)/\(Self.maxNotLiveViewRestarts, privacy: .public))")
             restartLiveView()
             return nil
         }
