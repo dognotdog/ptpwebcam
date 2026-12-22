@@ -354,6 +354,8 @@ class PtpWebcamCameraExtensionProviderSource: NSObject, CMIOExtensionProviderSou
 	/// strongly so the timer outlives the registration scope.
 	private var extHeartbeatTimer: DispatchSourceTimer?
 	private var extHeartbeatToken: Int32 = 0
+	/// Check token for kDarwinExtensionInstanceSlot.
+	private var extInstanceToken: Int32 = 0
 
 	/// Notify tokens for the streaming-state slot chain
 	/// (`kDarwinStreamingSlotPrefix.0..N`). Populated in init();
@@ -463,6 +465,13 @@ class PtpWebcamCameraExtensionProviderSource: NSObject, CMIOExtensionProviderSou
 		// reads if the heartbeat fires mid-property-publish).
 		extHeartbeatToken = Self.registerCheckToken(kDarwinExtensionHeartbeatSlot,
 		                                            label: "extHeartbeatSlot")
+		// Instance stamp, written with every heartbeat (see
+		// kDarwinExtensionInstanceSlot): start time and build number.
+		extInstanceToken = Self.registerCheckToken(kDarwinExtensionInstanceSlot,
+		                                           label: "extInstanceSlot")
+		let instanceStart = UInt64(Date().timeIntervalSince1970) & 0xFFFF_FFFF
+		let instanceBuild = UInt64(UInt32(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0)
+		let instanceStamp = (instanceStart << 32) | instanceBuild
 
 		// Streaming-state slots (see kDarwinStreamingSlotPrefix
 		// docs). Eight check tokens; `publishStreamingSet()` writes
@@ -476,6 +485,7 @@ class PtpWebcamCameraExtensionProviderSource: NSObject, CMIOExtensionProviderSou
 		timer.setEventHandler { [weak self] in
 			guard let self = self else { return }
 			let now = UInt64(Date().timeIntervalSince1970)
+			darwin_notify_set_state(self.extInstanceToken, instanceStamp)
 			darwin_notify_set_state(self.extHeartbeatToken, now)
 			darwin_notify_post(kDarwinExtensionHeartbeat)
 		}

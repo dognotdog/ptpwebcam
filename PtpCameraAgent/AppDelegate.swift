@@ -103,6 +103,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var agentHeartbeatSlotToken: Int32 = 0
     private var agentSawExtSlotToken: Int32 = 0
     private var extHeartbeatRecvToken: Int32 = 0
+    /// Check token for kDarwinExtensionInstanceSlot.
+    private var extInstanceSlotToken: Int32 = 0
+    /// Newest extension instance stamp seen (kDarwinExtensionInstanceSlot);
+    /// 0 until a heartbeat carries one.
+    private var lastExtensionInstance: UInt64 = 0
+    /// True once a heartbeat came while the instance slot was 0, i.e. from
+    /// an extension build that doesn't write it.
+    private var sawUnstampedExtension = false
     /// Slot token for `kDarwinClaimAnnounceSlot`. Read inside
     /// `handleClaimAnnouncement` whenever the broadcast fires.
     private var claimAnnounceSlotToken: Int32 = 0
@@ -262,6 +270,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                      &agentHeartbeatSlotToken)
         darwin_notify_register_check(kDarwinAgentSawExtensionSlot,
                                      &agentSawExtSlotToken)
+        darwin_notify_register_check(kDarwinExtensionInstanceSlot,
+                                     &extInstanceSlotToken)
 
         // Stamp `agentSawExtSlot` on every extension heartbeat we
         // hear. The heartbeat is the most frequent extension-side
@@ -274,6 +284,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let now = UInt64(Date().timeIntervalSince1970)
             darwin_notify_set_state(self.agentSawExtSlotToken, now)
             darwin_notify_post(kDarwinAgentSawExtension)
+            var instance: UInt64 = 0
+            darwin_notify_get_state(self.extInstanceSlotToken, &instance)
+            self.noteExtensionInstance(instance)
         }
 
         // Agent heartbeat timer. Stamp + post every 2 s with epoch
@@ -291,6 +304,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         timer.resume()
         agentHeartbeatTimer = timer
+    }
+
+    /// Called on `.main` with the instance stamp read at each extension
+    /// heartbeat. A newer extension process (after an install, or a
+    /// relaunch by macOS) has no camera open, but the agent still holds
+    /// the properties the previous process published, so the new
+    /// process's empty publish is dropped by the "ignoring empty-props
+    /// republish" rule and the auto-claim never runs. That happened at the
+    /// 266 install on 21 Dec 2026: the agent auto-claimed at 19:41:10.231,
+    /// while the old extension was still running, and the new one's
+    /// publish at 19:41:12.259 was ignored ("have 172 prev props").
+    ///
+    /// On a newer instance, forget what the previous process published
+    /// and ask for a republish: the new process's empty publish then
+    /// counts as a fresh connect, so `applySideEffects` auto-claims cameras
+    /// that are still in `claimedCameraKeys` (a release removed its camera
+    /// from there) and sticky values are replayed once for the new session.
+    /// A stamp smaller than the newest one (a previous process that is
+    /// still shutting down) is ignored.
+    private func noteExtensionInstance(_ instance: UInt64) {
+        if instance == 0 {
+            sawUnstampedExtension = true
+            return
+        }
+        guard instance > lastExtensionInstance else { return }
+        let previous = lastExtensionInstance
+        lastExtensionInstance = instance
+        // The first stamp since the agent started is not a change, unless
+        // an extension build without stamps was heard before it: the launch
+        // republish request covers that case otherwise.
+        guard previous != 0 || sawUnstampedExtension else { return }
+        AppDelegate.log("PtpCameraAgent: new extension process (build \(instance & 0xFFFF_FFFF), previous \(previous == 0 ? "unstamped" : String(previous & 0xFFFF_FFFF))) — dropping \(extCameras.count) camera state(s) and asking for a republish")
+        extCameras.removeAll()
+        stickyApplied.removeAll()
+        pendingStickyPicks.removeAll()
+        rebuildMenu()
+        darwin_notify_post(kDarwinCameraStateRepublish)
     }
 
     private var statusItem: NSStatusItem!

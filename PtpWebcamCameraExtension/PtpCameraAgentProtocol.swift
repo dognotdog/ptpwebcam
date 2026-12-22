@@ -170,6 +170,16 @@ let kDarwinAgentHeartbeatSlot      = "org.ptpwebcam.darwin.agentheartbeat"
 let kDarwinAgentSawExtension       = "org.ptpwebcam.darwin.AgentSawExtension"
 let kDarwinAgentSawExtensionSlot   = "org.ptpwebcam.darwin.agentsawext"
 
+// Extension instance. On every heartbeat the extension writes
+// (process start time in Unix epoch seconds << 32) | build number
+// (CFBundleVersion as an integer, 0 if it isn't one). A larger value
+// than the last one seen means a newer extension process. The agent uses
+// it to drop camera state it got from the previous process; the host
+// app and scripts/reinstall-extension.sh use it to tell which build is
+// running (`notifyutil -g org.ptpwebcam.darwin.extinstance`).
+// Builds before this slot existed leave it at 0.
+let kDarwinExtensionInstanceSlot   = "org.ptpwebcam.darwin.extinstance"
+
 // Per-camera streaming state — see mirror in
 // PtpCameraAgent/PtpCameraAgentProtocol.swift for the full design.
 let kDarwinStreamingChanged    = "org.ptpwebcam.darwin.StreamingChanged"
