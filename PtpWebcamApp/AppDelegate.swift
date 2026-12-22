@@ -401,8 +401,12 @@ func openPreview(cameraName: String) {
 
 	/// Registers (or restarts) PtpWebcamAgent via SMAppService agent(plistName:).
 	/// On first launch the BTM has no record (.notFound) so we call register().
-	/// On subsequent launches the agent is already .enabled, so we unregister and
-	/// re-register to pick up any new binary (upgrade path).
+	/// When the agent is already .enabled, it is unregistered and registered
+	/// again only if this app's build or location differs from the one that
+	/// last registered it (so a new agent binary starts after an upgrade), or
+	/// if the agent's heartbeat is missing. On any other launch it is left
+	/// running. The build and path are stored only after a successful
+	/// register, so a failed one is tried again on the next launch.
 	private func installAndStartCameraAgent() {
 		let agentSvc = SMAppService.agent(plistName: agentPlistName)
 		let agentStatus = agentSvc.status
@@ -413,7 +417,12 @@ func openPreview(cameraName: String) {
 	private func handleServiceStatus(_ status: SMAppService.Status, service: SMAppService, label: String) {
 		switch status {
 		case .enabled:
-			log.info("PtpWebcamAgent \(label, privacy: .public) enabled, restarting for update...")
+			if let reason = agentReregisterReason() {
+				log.notice("PtpWebcamAgent \(label, privacy: .public) enabled, registering again: \(reason, privacy: .public)")
+			} else {
+				log.info("PtpWebcamAgent \(label, privacy: .public) enabled, same build and path, heartbeat fresh — leaving it running")
+				return
+			}
 			service.unregister { [weak self] error in
 				guard let self else { return }
 				if let error {
@@ -439,10 +448,44 @@ func openPreview(cameraName: String) {
 		}
 	}
 
+	private let agentRegisteredBuildKey = "AgentRegisteredBuild"
+	private let agentRegisteredPathKey  = "AgentRegisteredPath"
+
+	private var appBuild: String {
+		Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+	}
+
+	/// Why an enabled agent should be registered again, or nil to leave it.
+	private func agentReregisterReason() -> String? {
+		let defaults = UserDefaults.standard
+		let build = defaults.string(forKey: agentRegisteredBuildKey)
+		let path = defaults.string(forKey: agentRegisteredPathKey)
+		if build != appBuild {
+			return "registered by build \(build ?? "none"), this is \(appBuild)"
+		}
+		if path != Bundle.main.bundlePath {
+			return "registered from \(path ?? "none"), this is \(Bundle.main.bundlePath)"
+		}
+		var token: Int32 = 0
+		var heartbeat: UInt64 = 0
+		// One check token per app launch; this runs once at launch.
+		darwin_notify_register_check(kDarwinAgentHeartbeatSlot, &token)
+		darwin_notify_get_state(token, &heartbeat)
+		let now = UInt64(Date().timeIntervalSince1970)
+		// Same 5 s threshold as the extension check and MainWindowView;
+		// the agent writes it every 2 s.
+		if heartbeat == 0 || now > heartbeat + 5 {
+			return heartbeat == 0 ? "no agent heartbeat" : "agent heartbeat \(now - heartbeat) s old"
+		}
+		return nil
+	}
+
 	private func doRegister(service: SMAppService, label: String) {
 		do {
 			try service.register()
 			log.info("PtpWebcamAgent registered via \(label, privacy: .public), status: \(String(describing: service.status), privacy: .public)")
+			UserDefaults.standard.set(appBuild, forKey: agentRegisteredBuildKey)
+			UserDefaults.standard.set(Bundle.main.bundlePath, forKey: agentRegisteredPathKey)
 		} catch {
 			let nsErr = error as NSError
 			log.error("PtpWebcamAgent register via \(label, privacy: .public) failed: \(nsErr.domain, privacy: .public)/\(nsErr.code) — \(error.localizedDescription, privacy: .public)")
