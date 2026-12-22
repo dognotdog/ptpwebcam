@@ -1137,7 +1137,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Property Command (agent → extension)
 
     private func postPropertyCommand(cameraId: String, propId: UInt32, value: NSNumber) {
-        let packed: UInt64 = (UInt64(3) << 56) | (UInt64(propId) << 32) | UInt64(value.uint32Value)
+        guard let packed = packSetPropCommand(propId: propId, value: value.uint32Value) else {
+            AppDelegate.error("PtpCameraAgent: property ID 0x\(String(propId, radix:16)) can't be packed, dropped")
+            return
+        }
         postCameraCommand(cameraId: cameraId, packed: packed,
                           label: "SET_PROP 0x\(String(propId, radix:16)) = \(value)")
     }

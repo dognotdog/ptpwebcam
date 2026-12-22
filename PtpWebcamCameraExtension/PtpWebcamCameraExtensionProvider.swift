@@ -728,7 +728,7 @@ class PtpWebcamCameraExtensionProviderSource: NSObject, CMIOExtensionProviderSou
 		var packed: UInt64 = 0
 		darwin_notify_get_state(slotToken, &packed)
 		let cmd    = UInt8((packed >> 56) & 0xFF)
-		let propId = UInt32((packed >> 32) & 0xFFFF)
+		let propId = unpackSetPropId(packed)
 		let value  = UInt32(packed & 0xFFFFFFFF)
 
 		guard let camera = usbCameras[cameraId] else {

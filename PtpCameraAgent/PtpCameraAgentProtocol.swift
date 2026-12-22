@@ -225,9 +225,32 @@ let kDarwinClaimAnnounceSlot = "org.ptpwebcam.darwin.claimannounce"
 
 // Agent → Extension: property set command
 // Agent writes a packed uint64 command to kDarwinPropertyCmdSlot, then posts kDarwinCameraPropertyCmd.
-// Bit layout: [63:56] cmd (3=SET_PROP) | [55:48] reserved | [47:32] propId (UInt16) | [31:0] value (UInt32)
+// Bit layout:
+//   [63:56] cmd (3=SET_PROP)
+//   [55:48] propId bits 31:24
+//   [47:32] propId bits 15:0
+//   [31: 0] value (UInt32)
+// Bits 23:16 of the ID are not carried. They are zero in every 32-bit ID
+// the app uses: Sigma's synthetic 0xF1/F2/F3 00 xxxx and Panasonic's
+// 0x0200 xxxx. For 16-bit IDs bits [55:48] are zero.
+// Keep both copies of these helpers in sync.
 let kDarwinCameraPropertyCmd   = "org.ptpwebcam.darwin.PropertyCmd"
 let kDarwinPropertyCmdSlot     = "org.ptpwebcam.darwin.propcmd"
+
+/// Packs a SET_PROP command. Returns nil if the ID has bits 23:16 set,
+/// which this layout can't carry.
+func packSetPropCommand(propId: UInt32, value: UInt32) -> UInt64? {
+    guard propId & 0x00FF_0000 == 0 else { return nil }
+    return (UInt64(3) << 56)
+        | (UInt64(propId >> 24) << 48)
+        | (UInt64(propId & 0xFFFF) << 32)
+        | UInt64(value)
+}
+
+/// Property ID of a command packed by `packSetPropCommand`.
+func unpackSetPropId(_ packed: UInt64) -> UInt32 {
+    (UInt32((packed >> 48) & 0xFF) << 24) | UInt32((packed >> 32) & 0xFFFF)
+}
 
 // MARK: - Extension → Agent: live view start failure
 //

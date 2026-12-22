@@ -875,8 +875,7 @@ extension ExtCamera {
 
 /// Posts a SET_PROP command on the per-camera property command channel
 /// the CMIO extension is listening on. Encodes the property and value
-/// into a uint64 (cmd=3 in the high byte, propId in bits 47..32, value
-/// in the low 32 bits) and writes/posts via Darwin notify — same wire
+/// into a uint64 (`packSetPropCommand`) and writes/posts via Darwin notify — same wire
 /// format the agent's menu uses, so the extension can't tell the
 /// difference between an in-menu change and a HUD-stepper tap.
 ///
@@ -921,7 +920,10 @@ extension ExtCamera {
     /// PTP set, then republishes property state. Both the agent menu
     /// and the host-app HUD use this to drive value changes.
     func postSet(propertyId: UInt32, value: UInt32) {
-        let packed: UInt64 = (UInt64(3) << 56) | (UInt64(propertyId) << 32) | UInt64(value)
+        guard let packed = packSetPropCommand(propId: propertyId, value: value) else {
+            NSLog("ExtCamera.postSet: property ID 0x%08x can't be packed, dropped", propertyId)
+            return
+        }
         postCommand(packed: packed)
     }
 
