@@ -105,6 +105,13 @@ enum PtpKnownCameras {
             (0x0451, "Z8", true),    (0x0452, "Z30", false),
             (0x0453, "Zf", false),   (0x0454, "Z6 III", false),
             (0x0455, "Z50 II", false),
+            // 0x0456: lsusb "04b0:0456 Nikon Corp. NIKON DSC Z5_2" in
+            // gphoto/gphoto2 issue #693 and gphoto-devel, 29 June 2025.
+            (0x0456, "Z5 II", false),
+            // 0x045B: OpenCine (erik-sutton95/OpenCine,
+            // Sources/OpenCineNikon/ZCameraCapabilityProfile.swift), which
+            // cites Nikon's MTP spec for the Z 5IIC.
+            (0x045B, "Z5IIC", false),
         ])
 
         // Canon (0x04A9).
