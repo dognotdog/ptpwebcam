@@ -363,6 +363,9 @@ final class PtpDumper {
         sigma.performVendorConnect()
         let props = sigma.discoverAllProperties()
         dumpPropertiesFromCache(props)
+        // performVendorConnect sent ConfigApi; send CloseApplication so
+        // the camera leaves API mode after the dump.
+        sigma.performVendorCleanup()
     }
 
     private func dumpViaPanasonicHandshake() {

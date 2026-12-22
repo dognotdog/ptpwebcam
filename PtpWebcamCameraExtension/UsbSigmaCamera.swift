@@ -5,11 +5,14 @@
 // "CamDataGroup" payload format that's NOT standard PTP GetDevicePropDesc.
 // Each DataGroup response is:
 //
-//   [0]      uint8     header / parity seed
+//   [0]      uint8     number of bytes in FieldPresent + fields
 //   [1..2]   uint16 BE FieldPresent  (16 flag bits, one per optional field)
 //   [3..N]   variable  fields whose bit is set, IN DECLARATION ORDER
 //                      (NOT in bit-position order)
 //   [N+1]    uint8     parity (sum of bytes 0..N mod 256)
+//
+// Length and parity match the fp capture in libgphoto2
+// camlibs/ptp2/cameras/sigma-fp.txt.
 //
 // Each group covers a different chunk of camera state:
 //   GetCamDataGroup1 (0x9012) — exposure: shutter/aperture/ISO/EVbias/AB
@@ -21,11 +24,11 @@
 // SetCamDataGroup1/2/3/4/5 (0x9016/17/18/24/28) flip the wire direction:
 // host sends the same bitfield + values; camera echoes acceptance.
 //
-// Numeric fields are APEX-encoded UInt8s for shutter/aperture/ISO/EVbias —
-// each step ≈ 1/8 EV. Conversion is:
-//   shutter seconds = 2^(-APEX × 1/8 × 8)  ... so APEX 64 → 1 sec, 96 → 1/8s
-//   f-number       = 2^(APEX × 1/16)        ... APEX 32 → f/4, 48 → f/8
-//   ISO            = 100 × 2^(APEX/24 - 5/3) ... APEX 64 → ISO 100
+// Shutter, aperture, ISO and exposure compensation are UInt8 codes with 8
+// steps per EV. The code tables at the end of this file and the labels in
+// PropertyFormatter.swift come from sigma-ptpy (sigma_ptpy/apex.py, enum.py)
+// and libgphoto2 (camlibs/ptp2/config.c). Line numbers in the comments are
+// those of the December 2026 versions.
 //
 // Property IDs are synthetic so they fit UsbCameraProperty.propertyId
 // (UInt32): high byte 0xF1/F2/F3 identifies the DataGroup; low 16 bits
@@ -48,6 +51,7 @@ private let PTP_CMD_SIGMA_GET_DATAGROUP5:        UInt16 = 0x9027
 private let PTP_CMD_SIGMA_SET_DATAGROUP5:        UInt16 = 0x9028
 private let PTP_CMD_SIGMA_GET_VIEW_FRAME:        UInt16 = 0x902B
 private let PTP_CMD_SIGMA_CONFIG_API:            UInt16 = 0x9035
+private let PTP_CMD_SIGMA_CLOSE_APPLICATION:     UInt16 = 0x902F
 
 /// Synthetic property-ID prefixes used to fit Sigma's per-DataGroup field
 /// codes into the UInt32 UsbCameraProperty.propertyId slot. High byte is
@@ -137,6 +141,55 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
         super.init(transport: transport, logTag: "UsbSigmaCamera")
     }
 
+    /// True after ConfigApi (0x9035) returned OK in this session, so
+    /// cleanup knows to send CloseApplication (0x902F).
+    private var apiConfigured = false
+
+    /// Sigma API handshake. Per the sigma-ptpy `config_api` docstring
+    /// (from Sigma's API documentation), ConfigApi is the first
+    /// instruction an API application sends, and other custom commands
+    /// are accepted after it until the USB connection is shut down or
+    /// CloseApplication is received. The same docstring says the camera
+    /// resets its settings to default while the API is connected and
+    /// restores the user's settings when the API connection closes.
+    /// sigma-ptpy sends it with one parameter, 0.
+    override func performVendorConnect() {
+        super.performVendorConnect()
+        guard supportedOps.contains(PTP_CMD_SIGMA_CONFIG_API) else {
+            cameraLog.fault("ConfigApi (0x9035) not advertised — skipping")
+            return
+        }
+        guard let (_, rsp) = try? transport.sendPtpCommand(
+                transport.buildCommand(code: PTP_CMD_SIGMA_CONFIG_API, parameters: [0])) else {
+            cameraLog.fault("ConfigApi (0x9035) transport error")
+            return
+        }
+        let code = transport.responseCode(from: rsp)
+        cameraLog.fault("ConfigApi (0x9035) → 0x\(String(code, radix: 16), privacy: .public)")
+        apiConfigured = (code == PTP_RSP_OK)
+    }
+
+    /// Tell the camera the API session is ending, before CLOSE_SESSION.
+    /// sigma-ptpy's `close_application` sends 0x902F with no parameters
+    /// and a 10-byte all-zero data phase (marked undocumented there);
+    /// the same payload is sent here.
+    override func performVendorCleanup() {
+        guard apiConfigured else { return }
+        apiConfigured = false
+        guard supportedOps.contains(PTP_CMD_SIGMA_CLOSE_APPLICATION) else {
+            cameraLog.fault("CloseApplication (0x902F) not advertised — skipping")
+            return
+        }
+        guard let (_, rsp) = try? transport.sendPtpCommand(
+                transport.buildCommand(code: PTP_CMD_SIGMA_CLOSE_APPLICATION),
+                outData: Data(count: 10)) else {
+            cameraLog.fault("CloseApplication (0x902F) transport error")
+            return
+        }
+        let code = transport.responseCode(from: rsp)
+        cameraLog.fault("CloseApplication (0x902F) → 0x\(String(code, radix: 16), privacy: .public)")
+    }
+
     /// Sigma fp doesn't honour standard PTP `GetDevicePropDesc (0x1014)`.
     /// We instead poll the three DataGroup opcodes (0x9012/13/14) and turn
     /// each set bit in the FieldPresent bitfield into a UsbCameraProperty.
@@ -199,8 +252,8 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
             // Sigma doesn't ship a "valid values" list with each
             // DataGroup response (that's what GetCamCanSetInfo5 is for).
             // To give the menu enum pickers, we synthesise plausible
-            // value lists for the user-facing properties using the
-            // APEX formulas / known sigma-ptpy enum tables. Missing
+            // value lists for the user-facing properties from the
+            // sigma-ptpy tables. Missing
             // entries means "show as static label, not pickable".
             let enums = Self.sigmaSyntheticEnum(forPropId: field.propId)
             out[field.propId] = UsbCameraProperty(
@@ -220,40 +273,38 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
     /// Synthesize a list of valid values for a Sigma property so the menu
     /// can offer an enum picker. Returns nil for properties that aren't
     /// user-facing (BatteryState, FrameBufferState, focal length, reserved
-    /// fields). Encoding follows the formulas in
-    /// `PropertyFormatter.formatSigmaExtProp` so the picker labels stay
-    /// consistent with the displayed current value.
+    /// fields). `formatSigmaExtProp` in PropertyFormatter.swift has the
+    /// label for every code listed here.
     private static func sigmaSyntheticEnum(forPropId propId: UInt32) -> [NSNumber]? {
         let group = (propId >> 24) & 0xFF
         let mask  = propId & 0xFFFF
         switch (group, mask) {
-        case (0xF1, 0x0100):    // ShutterSpeed APEX × 8.
-            // Coarse 1/3-EV grid covering 30 s through 1/8000 s. APEX
-            // value for "X sec" = -log2(X) × 8, packed as uint8 with
-            // signed wrap for slow shutter (e.g. 1" = -log2(1)×8 = 0;
-            // 30" wraps via two's-complement to ~0xD9).
-            return sigmaShutterApexStops.map { NSNumber(value: $0) }
-        case (0xF1, 0x0200):    // Aperture APEX × 16.
-            return sigmaApertureApexStops.map { NSNumber(value: $0) }
-        case (0xF1, 0x1000):    // ISO APEX × 8 from ISO 100 = 40.
-            return sigmaIsoApexStops.map { NSNumber(value: $0) }
-        case (0xF1, 0x2000):    // ExpComp (signed int8 / 8 EV).
-            // ±3 EV in 1/3-stop steps, plus 0.
-            return sigmaExpCompApexStops.map { NSNumber(value: $0) }
-        case (0xF2, 0x0100):    // DriveMode
-            return Array(1...7).map { NSNumber(value: UInt8($0)) }
-        case (0xF2, 0x0400):    // ExposureMode (P/A/S/M)
-            return Array(1...4).map { NSNumber(value: UInt8($0)) }
-        case (0xF2, 0x0800):    // AEMeteringMode
-            return Array(1...3).map { NSNumber(value: UInt8($0)) }
-        case (0xF2, 0x0020):    // WhiteBalance — codes from sigma-ptpy
-            return Array(1...13).map { NSNumber(value: UInt8($0)) }
-        case (0xF2, 0x0080):    // ImageQuality
-            return [0x02, 0x04, 0x08, 0x10, 0x12, 0x14, 0x18].map { NSNumber(value: UInt8($0)) }
-        case (0xF3, 0x1000):    // ColorMode (0x00..0x0F)
-            return Array(0...0x0F).map { NSNumber(value: UInt8($0)) }
-        case (0xF3, 0x0800):    // ColorSpace (0=sRGB, 1=AdobeRGB)
+        case (0xF1, 0x0100):    // ShutterSpeed
+            return sigmaShutterCodes.map { NSNumber(value: $0) }
+        case (0xF1, 0x0200):    // Aperture
+            return sigmaApertureCodes.map { NSNumber(value: $0) }
+        case (0xF1, 0x0800):    // ISOAuto — enum.py:28 (0 manual, 1 auto)
             return [0, 1].map { NSNumber(value: UInt8($0)) }
+        case (0xF1, 0x1000):    // ISOSpeed
+            return sigmaIsoCodes.map { NSNumber(value: $0) }
+        case (0xF1, 0x2000):    // ExpComp
+            return sigmaExpCompCodes.map { NSNumber(value: $0) }
+        case (0xF2, 0x0100):    // DriveMode — enum.py:43
+            return [1, 2, 3, 4, 7].map { NSNumber(value: UInt8($0)) }
+        case (0xF2, 0x0400):    // ExposureMode — enum.py:57 (P/A/S/M, C1/C2/C3)
+            return [1, 2, 3, 4, 0x10, 0x20, 0x40].map { NSNumber(value: UInt8($0)) }
+        case (0xF2, 0x0800):    // AEMeteringMode — enum.py:69
+            return [1, 2, 3, 4].map { NSNumber(value: UInt8($0)) }
+        case (0xF2, 0x0020):    // WhiteBalance — enum.py:102, without Null and
+                                // the CustomCapt1/2/3 codes (0x09/0x0B/0x0D)
+            return [0x01, 0x0F, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0E, 0x08, 0x0A, 0x0C]
+                .map { NSNumber(value: UInt8($0)) }
+        case (0xF2, 0x0080):    // ImageQuality — enum.py:128
+            return [0x02, 0x04, 0x08, 0x10, 0x12].map { NSNumber(value: UInt8($0)) }
+        case (0xF3, 0x1000):    // ColorMode — enum.py:142
+            return Array(0...0x0C).map { NSNumber(value: UInt8($0)) }
+        case (0xF3, 0x0800):    // ColorSpace — enum.py:136
+            return [1, 2].map { NSNumber(value: UInt8($0)) }
         default:
             return nil
         }
@@ -266,27 +317,30 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
     /// then sends it via the matching SetCamDataGroup opcode.
     ///
     /// Wire format mirrors the read side:
-    ///   [_Header:1=0] [FieldPresent:2 BE] [field value: 1-2 bytes] [_Parity:1=0]
-    /// sigma-ptpy hard-codes both _Header and _Parity to 0, suggesting the
-    /// firmware doesn't actually validate them — we match that convention.
+    ///   [size of FieldPresent + value] [FieldPresent:2 BE] [field value: 1-2 bytes] [sum of all previous bytes]
+    /// libgphoto2 camlibs/ptp2/cameras/sigma-fp.txt:100 has a captured
+    /// SetCamDataGroup2 with ExposureMode = 4 in this form: 03 04 00 04 0b.
+    /// The captured group 3 and 4 writes have the same first four bytes and
+    /// checksum rule but are padded with zeros to 22 bytes. There is no
+    /// captured group 1 write, and the references differ on it: sigma-ptpy
+    /// (schema.py) puts the value right after FieldPresent, as here, with 0
+    /// for the first and last byte. libgphoto2 (config.c
+    /// `_put_SigmaFP_Aperture`) sends 22 bytes with first byte 0x13 and the
+    /// aperture at byte 4, after an empty shutter byte.
     override func performPropertySet(_ pending: PendingSet) {
         let group   = (pending.propId >> 24) & 0xFF
         let mask    = UInt16(pending.propId & 0xFFFF)
 
-        let getOpcode:  UInt16
         let setOpcode:  UInt16
         let fields:     [SigmaField]
         switch group {
         case 0xF1:
-            getOpcode = PTP_CMD_SIGMA_GET_DATAGROUP1
             setOpcode = PTP_CMD_SIGMA_SET_DATAGROUP1
             fields    = sigmaDataGroup1Fields
         case 0xF2:
-            getOpcode = PTP_CMD_SIGMA_GET_DATAGROUP2
             setOpcode = PTP_CMD_SIGMA_SET_DATAGROUP2
             fields    = sigmaDataGroup2Fields
         case 0xF3:
-            getOpcode = PTP_CMD_SIGMA_GET_DATAGROUP3
             setOpcode = PTP_CMD_SIGMA_SET_DATAGROUP3
             fields    = sigmaDataGroup3Fields
         default:
@@ -302,9 +356,9 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
             return
         }
 
-        // Build payload: header(0) + FieldPresent BE + value bytes + parity(0).
+        // Build payload: size + FieldPresent BE + value bytes + parity.
         var payload = Data()
-        payload.append(0)                                              // _Header
+        payload.append(UInt8(field.byteCount + 2))                      // FieldPresent + value
         payload.append(UInt8((mask >> 8) & 0xFF))                       // FP hi
         payload.append(UInt8(mask & 0xFF))                              // FP lo
         if field.isUInt16 {
@@ -313,7 +367,7 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
         } else {
             payload.append(UInt8(pending.value & 0xFF))
         }
-        payload.append(0)                                              // _Parity
+        payload.append(payload.reduce(0, &+))                           // parity
 
         let cmd = transport.buildCommand(code: setOpcode)
         guard let (_, rsp) = try? transport.sendPtpCommand(cmd, outData: payload) else {
@@ -325,11 +379,16 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
         cameraLog.fault("Sigma SetCamDataGroup \(field.name, privacy: .public) = \(pending.value, privacy: .public) payload=\(hex, privacy: .public) → 0x\(String(code, radix: 16), privacy: .public)")
         guard code == PTP_RSP_OK else { return }
 
-        // Re-fetch the whole group so the agent's menu sees the committed
-        // state (Sigma sometimes adjusts adjacent fields — changing
-        // aperture in S mode bumps shutter, etc.).
+        // Re-fetch all groups so the agent's menu sees what the camera has
+        // now, including fields of other groups (the exposure mode is in
+        // group 2, shutter / aperture / ISO in group 1).
         var refreshed: [UInt32: UsbCameraProperty] = [:]
-        fetchDataGroup(opcode: getOpcode, fields: fields, into: &refreshed)
+        fetchDataGroup(opcode: PTP_CMD_SIGMA_GET_DATAGROUP1,
+                       fields: sigmaDataGroup1Fields, into: &refreshed)
+        fetchDataGroup(opcode: PTP_CMD_SIGMA_GET_DATAGROUP2,
+                       fields: sigmaDataGroup2Fields, into: &refreshed)
+        fetchDataGroup(opcode: PTP_CMD_SIGMA_GET_DATAGROUP3,
+                       fields: sigmaDataGroup3Fields, into: &refreshed)
         if !refreshed.isEmpty {
             for (k, v) in refreshed { discoveredProperties[k] = v }
             onPropertiesDiscovered?(refreshed)
@@ -372,61 +431,38 @@ final class UsbSigmaCamera: UsbPtpCameraBase {
     }
 }
 
-// MARK: - Sigma synthetic enum tables (file-private)
+// MARK: - Sigma value codes offered in the menu (file-private)
+//
+// The camera's own list of valid values (GetCamCanSetInfo5) is not read, so
+// a body or lens may refuse some of these.
 
-/// Standard 1/3-EV shutter stops from 30 s to 1/8000 s in APEX×8 units.
-/// Slower speeds map to signed-wrapped uint8 values: 1 s = APEX 0,
-/// 2 s = APEX −8 (=0xF8), 30 s = APEX −39.2 (≈0xD9).
-private let sigmaShutterApexStops: [UInt8] = {
-    // Build from a (seconds, label) list and convert each to APEX×8.
-    let seconds: [Double] = [
-        30, 25, 20, 15, 13, 10, 8, 6, 5, 4, 3.2, 2.5, 2, 1.6, 1.3, 1,
-        1/1.3, 1/1.6, 1/2, 1/2.5, 1/3.2, 1/4, 1/5, 1/6, 1/8, 1/10,
-        1/13, 1/15, 1/20, 1/25, 1/30, 1/40, 1/50, 1/60, 1/80, 1/100,
-        1/125, 1/160, 1/200, 1/250, 1/320, 1/400, 1/500, 1/640, 1/800,
-        1/1000, 1/1250, 1/1600, 1/2000, 1/2500, 1/3200, 1/4000, 1/5000,
-        1/6400, 1/8000,
-    ]
-    return seconds.map { s in
-        let apex = -8.0 * log2(s)
-        let rounded = Int(apex.rounded())
-        return UInt8(truncatingIfNeeded: rounded)
-    }
-}()
+/// 30 s through 1/8000 s in 1/3-EV steps. sigma-ptpy apex.py:104 and
+/// libgphoto2 config.c:6337 agree on every code here.
+private let sigmaShutterCodes: [UInt8] = [
+    16, 19, 21, 24, 27, 29, 32, 35, 37, 40, 43, 45, 48, 51, 53, 56, 59, 61,
+    64, 67, 69, 72, 75, 77, 80, 83, 85, 88, 91, 93, 96, 99, 101, 104, 107,
+    109, 112, 115, 117, 120, 123, 125, 128, 131, 133, 136, 139, 141, 144,
+    147, 149, 152, 155, 157, 160,
+]
 
-/// 1/3-EV aperture stops from f/1.0 to f/22 in APEX×16 units.
-private let sigmaApertureApexStops: [UInt8] = {
-    let fNumbers: [Double] = [
-        1.0, 1.1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.5, 2.8, 3.2, 3.5,
-        4.0, 4.5, 5.0, 5.6, 6.3, 7.1, 8.0, 9.0, 10.0, 11.0, 13.0, 14.0,
-        16.0, 18.0, 20.0, 22.0,
-    ]
-    return fNumbers.map { f in
-        let apex = 16.0 * log2(f)
-        return UInt8(apex.rounded())
-    }
-}()
+/// f/1.0 through f/22 in 1/3-EV steps. sigma-ptpy apex.py:126 and libgphoto2
+/// config.c:6216 agree on every code here, except that libgphoto2 has no
+/// entry for 37 (f/3.5).
+private let sigmaApertureCodes: [UInt8] = [
+    8, 11, 13, 16, 19, 21, 24, 27, 29, 32, 35, 37, 40, 43, 45, 48, 51, 53,
+    56, 59, 61, 64, 67, 69, 72, 75, 77, 80,
+]
 
-/// 1/3-EV ISO stops from 100 to 102400 in APEX×8 units.
-/// APEX 40 = ISO 100; each +8 doubles the ISO.
-private let sigmaIsoApexStops: [UInt8] = {
-    let isos: [Double] = [
-        100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250,
-        1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800,
-        16000, 20000, 25600, 32000, 40000, 51200, 64000, 80000, 102400,
-    ]
-    return isos.map { iso in
-        let apex = 40.0 + 8.0 * log2(iso / 100.0)
-        return UInt8(apex.rounded())
-    }
-}()
+/// ISO 100 through 102400 in 1/3-EV steps. sigma-ptpy apex.py:66;
+/// libgphoto2 has no ISO table for the fp.
+private let sigmaIsoCodes: [UInt8] = [
+    32, 35, 37, 40, 43, 45, 48, 51, 53, 56, 59, 61, 64, 67, 69, 72, 75, 77,
+    80, 83, 85, 88, 91, 93, 96, 99, 101, 104, 107, 109, 112,
+]
 
-/// ±3 EV exposure compensation in 1/3-stop steps (signed int8 × 8).
-/// Stored as two's-complement when packed in the schema's UInt8 slot.
-private let sigmaExpCompApexStops: [UInt8] = {
-    let evs: [Double] = stride(from: -3.0, through: 3.0, by: 1.0/3.0).map { $0 }
-    return evs.map { ev in
-        let apex = Int(round(ev * 8.0))
-        return UInt8(truncatingIfNeeded: apex)
-    }
-}()
+/// −3 EV through +3 EV in 1/3-EV steps (two's complement). sigma-ptpy
+/// apex.py:82; libgphoto2 has no exposure compensation table for the fp.
+private let sigmaExpCompCodes: [UInt8] = [
+    232, 235, 237, 240, 243, 245, 248, 251, 253, 0,
+    3, 5, 8, 11, 14, 16, 19, 21, 24,
+]

@@ -399,13 +399,10 @@ private func formatPanasonicExtProp(_ value: NSNumber, propId: UInt32) -> String
 
 // MARK: - Sigma fp formatters
 //
-// Sigma fp encodes numeric exposure properties in APEX units packed into
-// a UInt8 with × 8 sub-stop precision (standard photographic convention).
-// Conversion formulas:
-//   Shutter:  seconds = 2^(-apex_byte / 8) — APEX 64 → 1.0 s, 96 → 1/8 s
-//   Aperture: f-number = 2^(apex_byte / 16) — APEX 32 → f/4, 48 → f/8
-//   ISO:      ISO = 100 × 2^((apex_byte - 40) / 8) — APEX 40 → ISO 100
-//   ExpComp:  EV = (signed int8 apex_byte) / 8.0
+// Labels for the value codes of the Sigma fp. Sources: sigma-ptpy
+// (sigma_ptpy/apex.py, enum.py) and libgphoto2 (camlibs/ptp2/config.c);
+// line numbers are those of the December 2026 versions. A code that is not
+// in a table is shown as its number.
 //
 // Synthetic property IDs come from `UsbSigmaCamera`:
 //   0xF1xxxxxx → DataGroup1 (exposure)
@@ -414,51 +411,107 @@ private func formatPanasonicExtProp(_ value: NSNumber, propId: UInt32) -> String
 // Low 16 bits hold the FieldPresent bit mask, so 0xF1000100 is ShutterSpeed,
 // 0xF1000200 is Aperture, etc. We dispatch on those.
 
-/// Sigma DataGroup2 WhiteBalance enum value names. Tags from sigma-ptpy
-/// schema.py's `WhiteBalance` IntEnum.
+/// apex.py:104 and config.c:6337. The codes both have agree; 8 (bulb),
+/// 44 (3 s) and 162 (sync) are in config.c only.
+private let sigmaShutterTable: [UInt32: String] = [
+    8: "Bulb", 16: "30\"", 19: "25\"", 21: "20\"", 24: "15\"", 27: "13\"", 29: "10\"",
+    32: "8\"", 35: "6\"", 37: "5\"", 40: "4\"", 43: "3.2\"", 44: "3\"", 45: "2.5\"",
+    48: "2\"", 51: "1.6\"", 53: "1.3\"", 56: "1\"", 59: "0.8\"", 61: "0.6\"",
+    64: "0.5\"", 67: "0.4\"", 69: "0.3\"",
+    72: "1/4", 75: "1/5", 77: "1/6", 80: "1/8", 83: "1/10", 85: "1/13", 88: "1/15",
+    91: "1/20", 93: "1/25", 96: "1/30", 99: "1/40", 101: "1/50", 104: "1/60",
+    107: "1/80", 109: "1/100", 112: "1/125", 115: "1/160", 117: "1/200", 120: "1/250",
+    123: "1/320", 125: "1/400", 128: "1/500", 131: "1/640", 133: "1/800", 136: "1/1000",
+    139: "1/1250", 141: "1/1600", 144: "1/2000", 147: "1/2500", 149: "1/3200",
+    152: "1/4000", 155: "1/5000", 157: "1/6000", 160: "1/8000", 162: "Sync",
+    163: "1/10000", 165: "1/12800", 168: "1/16000", 171: "1/20000", 173: "1/25600",
+    176: "1/32000",
+]
+
+/// apex.py:126 and config.c:6216. They differ only at f/57 (191 against
+/// 101) and at 108 (f/76, apex.py only) and 109 (f/81, config.c only);
+/// those codes are left out. 37 (f/3.5) is in apex.py only.
+private let sigmaApertureTable: [UInt32: String] = [
+    8: "f/1.0", 11: "f/1.1", 13: "f/1.2", 16: "f/1.4", 19: "f/1.6", 21: "f/1.8",
+    24: "f/2.0", 27: "f/2.2", 29: "f/2.5", 32: "f/2.8", 35: "f/3.2", 37: "f/3.5",
+    40: "f/4.0", 43: "f/4.5", 45: "f/5.0", 48: "f/5.6", 51: "f/6.3", 53: "f/7.1",
+    56: "f/8.0", 59: "f/9.0", 61: "f/10", 64: "f/11", 67: "f/13", 69: "f/14",
+    72: "f/16", 75: "f/18", 77: "f/20", 80: "f/22", 83: "f/25", 85: "f/29",
+    88: "f/32", 91: "f/36", 93: "f/40", 96: "f/45", 99: "f/51", 104: "f/64",
+    107: "f/72", 112: "f/91",
+]
+
+/// apex.py:66.
+private let sigmaIsoTable: [UInt32: String] = [
+    0: "ISO 6", 3: "ISO 8", 5: "ISO 10", 8: "ISO 12", 11: "ISO 16", 13: "ISO 20",
+    16: "ISO 25", 19: "ISO 32", 21: "ISO 40", 24: "ISO 50", 27: "ISO 64", 29: "ISO 80",
+    32: "ISO 100", 35: "ISO 125", 37: "ISO 160", 40: "ISO 200", 43: "ISO 250",
+    45: "ISO 320", 48: "ISO 400", 51: "ISO 500", 53: "ISO 640", 56: "ISO 800",
+    59: "ISO 1000", 61: "ISO 1250", 64: "ISO 1600", 67: "ISO 2000", 69: "ISO 2500",
+    72: "ISO 3200", 75: "ISO 4000", 77: "ISO 5000", 80: "ISO 6400", 83: "ISO 8000",
+    85: "ISO 10000", 88: "ISO 12800", 91: "ISO 16000", 93: "ISO 20000",
+    96: "ISO 25600", 99: "ISO 32000", 101: "ISO 40000", 104: "ISO 51200",
+    107: "ISO 64000", 109: "ISO 80000", 112: "ISO 102400",
+]
+
+/// apex.py:82. Two entries there break the pattern and are
+/// kept as they are: +1.7 is 14 (−1.7 is −13), and 253 is labelled −0.4
+/// (3 is +0.3).
+private let sigmaExpCompTable: [UInt32: String] = [
+    205: "-6.3 EV", 208: "-6.0 EV", 211: "-5.7 EV", 213: "-5.3 EV", 216: "-5.0 EV",
+    219: "-4.7 EV", 221: "-4.3 EV", 224: "-4.0 EV", 227: "-3.7 EV", 229: "-3.3 EV",
+    232: "-3.0 EV", 235: "-2.7 EV", 237: "-2.3 EV", 240: "-2.0 EV", 243: "-1.7 EV",
+    245: "-1.3 EV", 248: "-1.0 EV", 251: "-0.7 EV", 253: "-0.4 EV", 0: "0.0 EV",
+    3: "+0.3 EV", 5: "+0.7 EV", 8: "+1.0 EV", 11: "+1.3 EV", 14: "+1.7 EV",
+    16: "+2.0 EV", 19: "+2.3 EV", 21: "+2.7 EV", 24: "+3.0 EV",
+    27: "+3.3 EV", 29: "+3.7 EV", 32: "+4.0 EV", 35: "+4.3 EV", 37: "+4.7 EV",
+    40: "+5.0 EV", 43: "+5.3 EV", 45: "+5.7 EV", 48: "+6.0 EV", 51: "+6.3 EV",
+]
+
+/// enum.py:102.
 private let sigmaWhiteBalanceTable: [UInt32: String] = [
-    1: "Auto", 2: "Auto (Ambient Priority)",
-    3: "Sunlight",  4: "Shade",   5: "Overcast",
-    6: "Incandescent", 7: "Fluorescent",
-    8: "Flash",     9: "Custom 1", 10: "Custom 2", 11: "Custom 3",
-    12: "Custom (Capture)", 13: "Color Temperature",
+    0x01: "Auto", 0x02: "Sunlight", 0x03: "Shade", 0x04: "Overcast",
+    0x05: "Incandescent", 0x06: "Fluorescent", 0x07: "Flash",
+    0x08: "Custom 1", 0x09: "Custom 1 (Capture)",
+    0x0A: "Custom 2", 0x0B: "Custom 2 (Capture)",
+    0x0C: "Custom 3", 0x0D: "Custom 3 (Capture)",
+    0x0E: "Color Temperature", 0x0F: "Auto (Light Source Priority)",
 ]
 
+/// enum.py:57.
 private let sigmaExposureModeTable: [UInt32: String] = [
-    1: "P", 2: "A", 3: "S", 4: "M",
-    // Movie modes share the codes 1-4 with a separate SpecialMode flag.
+    1: "P", 2: "A", 3: "S", 4: "M", 0x10: "C1", 0x20: "C2", 0x40: "C3",
 ]
 
+/// enum.py:43.
 private let sigmaDriveModeTable: [UInt32: String] = [
-    1: "Single", 2: "Continuous (High)", 3: "Continuous (Med)",
-    4: "Continuous (Low)", 5: "Self-Timer (2s)",
-    6: "Self-Timer (10s)", 7: "Interval",
+    1: "Single", 2: "Continuous", 3: "Self-Timer (2s)",
+    4: "Self-Timer (10s)", 7: "Interval",
 ]
 
+/// enum.py:69.
 private let sigmaMeteringTable: [UInt32: String] = [
-    1: "Evaluative", 2: "Centre-weighted Average",
-    3: "Spot",
+    1: "Evaluative", 2: "Center-weighted Average", 3: "Center Area", 4: "Spot",
 ]
 
+/// enum.py:128.
 private let sigmaImageQualityTable: [UInt32: String] = [
     0x02: "JPEG Fine", 0x04: "JPEG Normal", 0x08: "JPEG Basic",
-    0x10: "DNG",       0x12: "DNG + JPEG Fine",
-    0x14: "DNG + JPEG Normal", 0x18: "DNG + JPEG Basic",
+    0x10: "DNG",       0x12: "DNG + JPEG",
 ]
 
+/// enum.py:142.
 private let sigmaColorModeTable: [UInt32: String] = [
-    0x00: "Normal",   0x01: "Sepia",
-    0x02: "B&W",      0x03: "Standard", 0x04: "Vivid",
-    0x05: "Neutral",  0x06: "Portrait", 0x07: "Landscape",
-    0x08: "Cinema",   0x09: "Sunset Red",
-    0x0A: "Forest Green",
-    0x0B: "FOV Classic Blue", 0x0C: "FOV Classic Yellow",
-    0x0D: "Powder Blue",      0x0E: "Duotone",
-    0x0F: "Off",
+    0x00: "Normal",   0x01: "Sepia",     0x02: "Monochrome",
+    0x03: "Standard", 0x04: "Vivid",     0x05: "Neutral",
+    0x06: "Portrait", 0x07: "Landscape", 0x08: "FOV Classic Blue",
+    0x09: "Sunset",   0x0A: "Forest",    0x0B: "Cinema",
+    0x0C: "FOV Classic Yellow",
 ]
 
+/// enum.py:136.
 private let sigmaColorSpaceTable: [UInt32: String] = [
-    0: "sRGB", 1: "AdobeRGB",
+    1: "sRGB", 2: "AdobeRGB",
 ]
 
 private func formatSigmaExtProp(_ value: NSNumber, propId: UInt32) -> String? {
@@ -470,26 +523,17 @@ private func formatSigmaExtProp(_ value: NSNumber, propId: UInt32) -> String? {
     let mask  = propId & 0xFFFF
 
     switch (group, mask) {
-    case (0xF1, 0x0100):    // ShutterSpeed (APEX × 8)
-        if v == 0 { return "—" }
-        let seconds = pow(2.0, -Double(v) / 8.0)
-        if seconds >= 1 {
-            return String(format: "%.1f\"", seconds)
-        } else {
-            return "1/\(Int((1.0 / seconds).rounded()))"
-        }
-    case (0xF1, 0x0200):    // Aperture (APEX × 16 — 2 stops per APEX)
-        if v == 0 { return "—" }
-        let f = pow(2.0, Double(v) / 16.0)
-        return String(format: "f/%.1f", f)
-    case (0xF1, 0x1000):    // ISOSpeed (APEX × 8 from ISO 100=40)
-        if v == 0 { return "Auto" }
-        let iso = 100.0 * pow(2.0, (Double(v) - 40.0) / 8.0)
-        return "ISO \(Int(iso.rounded()))"
-    case (0xF1, 0x2000):    // ExpComp (signed int8 / 8 EV)
-        let signed = Int(Int8(bitPattern: UInt8(v & 0xFF)))
-        return String(format: "%+.2f EV", Double(signed) / 8.0)
-    case (0xF1, 0x4000):    // ABValue (same encoding as ExpComp)
+    case (0xF1, 0x0100):    // ShutterSpeed
+        return sigmaShutterTable[v] ?? "Shutter ?(\(v))"
+    case (0xF1, 0x0200):    // Aperture
+        return sigmaApertureTable[v] ?? "f/?(\(v))"
+    case (0xF1, 0x0800):    // ISOAuto — enum.py:28
+        return v == 0 ? "Off" : (v == 1 ? "On" : "?(\(v))")
+    case (0xF1, 0x1000):    // ISOSpeed
+        return sigmaIsoTable[v] ?? "ISO ?(\(v))"
+    case (0xF1, 0x2000):    // ExpComp
+        return sigmaExpCompTable[v] ?? "EV ?(\(v))"
+    case (0xF1, 0x4000):    // ABValue (signed int8 / 8 EV)
         let signed = Int(Int8(bitPattern: UInt8(v & 0xFF)))
         return String(format: "%+.2f EV", Double(signed) / 8.0)
     case (0xF1, 0x0008):    // CurrentLensFocalLength (uint16 fixed-point, 4 frac bits)

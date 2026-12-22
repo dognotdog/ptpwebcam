@@ -148,14 +148,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Property IDs that should be persisted across reconnects, per vendor.
-    /// Right now only Nikon's "Live Image Size" (0xD1AC) — the camera resets
-    /// to its default (often 640×480) on every fresh PTP session, so without
-    /// this the user has to repick their preferred resolution every plug.
-    /// Extend the set as we identify more "remember-the-last-pick" properties.
-    private static let stickyPropIds: [ProtocolFamily: Set<UInt32>] = [
+    /// Property IDs that should be persisted across reconnects, per vendor,
+    /// in the order they are sent after a connect.
+    /// Nikon: "Live Image Size" (0xD1AC) — the camera resets to its default
+    /// (often 640×480) on every fresh PTP session, so without this the user
+    /// has to repick their preferred resolution every plug.
+    /// Sigma: every setting the menu offers. Per the sigma-ptpy `config_api`
+    /// docstring the camera resets its settings to default when ConfigApi is
+    /// sent, which the extension does on each connect.
+    private static let stickyPropIds: [ProtocolFamily: [UInt32]] = [
         .nikon: [0xD1AC],   // LV Image Size
+        .sigma: [
+            0xF2000400,     // Exposure Mode
+            0xF1000800,     // ISO Auto
+            0xF1000100,     // Shutter Speed
+            0xF1000200,     // Aperture
+            0xF1001000,     // ISO
+            0xF1002000,     // Exposure Compensation
+            0xF2000020,     // White Balance
+            0xF3001000,     // Color Mode
+        ],
     ]
+
+    /// Sigma picks waiting for the camera to report the picked value, keyed
+    /// by cameraId and property ID. The extension republishes after a
+    /// successful write only, so a pick the camera refused is not saved.
+    private var pendingStickyPicks: [String: [UInt32: (value: UInt32, at: Date)]] = [:]
+
+    /// Cameras the user released. Keeps a late publish from the closed
+    /// session from using up the replay for the next claim.
+    private var releasedCameraIds: Set<String> = []
+
+    /// How long a pick may wait for the camera to report it.
+    private static let stickyPickTimeout: TimeInterval = 10
+    /// How long a re-sent value may wait before the next one is sent.
+    private static let stickyReplayTimeout: TimeInterval = 3
 
     private static func stickyKey(_ claimKey: String, _ propId: UInt32) -> String {
         String(format: "%@:%04x", claimKey, propId)
@@ -926,6 +953,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // (or under a fresh IOKit registry entry id), we want to replay
             // saved values again.
             stickyApplied.remove(cameraId)
+            pendingStickyPicks.removeValue(forKey: cameraId)
+            releasedCameraIds.remove(cameraId)
             AppDelegate.log("PtpCameraAgent: camera removed from menu: \(cameraId)")
             rebuildMenu()
             return
@@ -1003,28 +1032,102 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sendClaimCommand(vid: vid, pid: pid, serial: serial, claim: true)
         }
 
+        saveConfirmedStickyPicks(for: newCam)
+
         // Replay saved sticky property values exactly once per camera-session
-        // (first property publish after connect). For each sticky propId we
-        // know about, if the user has a remembered value and the camera's
-        // current value differs, post a SET. The `stickyApplied` guard keeps
-        // us from re-firing on every subsequent state republish (e.g. after
-        // a successful SET or the agent-startup republish handshake).
-        if !properties.isEmpty, !stickyApplied.contains(cameraId) {
+        // (first property publish after connect). The `stickyApplied` guard
+        // keeps us from re-firing on every subsequent state republish (e.g.
+        // after a successful SET or the agent-startup republish handshake).
+        if !properties.isEmpty, !releasedCameraIds.contains(cameraId),
+           !stickyApplied.contains(cameraId) {
             stickyApplied.insert(cameraId)
-            let saved = stickyPropertyValues
-            for propId in Self.stickyPropIds[vendor] ?? [] {
-                guard let savedVal = saved[Self.stickyKey(claimKey, propId)],
-                      let current = properties[propId] else { continue }
-                if current.value.uint32Value != savedVal {
-                    AppDelegate.log("PtpCameraAgent: replaying sticky prop \(claimKey)/0x\(String(propId, radix:16)) = \(savedVal) (camera has \(current.value))")
-                    postPropertyCommand(cameraId: cameraId, propId: propId, value: NSNumber(value: savedVal))
-                }
-            }
+            replayStickyValues(cameraId: cameraId, propIds: Self.stickyPropIds[vendor] ?? [])
         }
 
         // Note: `rebuildMenu()` is invoked by `processPropertyStateJson`
         // after this returns — kept there so disconnect and update paths
         // are symmetric.
+    }
+
+    /// Save the picks that this publish shows the camera has taken over.
+    private func saveConfirmedStickyPicks(for camera: ExtCamera) {
+        guard let picks = pendingStickyPicks[camera.cameraId] else { return }
+        for (propId, pick) in picks {
+            if Date().timeIntervalSince(pick.at) > Self.stickyPickTimeout {
+                AppDelegate.log("PtpCameraAgent: sticky prop \(camera.claimKey)/0x\(String(propId, radix:16)) = \(pick.value) not confirmed by the camera, not saved")
+            } else if camera.properties[propId]?.value.uint32Value == pick.value {
+                saveStickyValue(pick.value, claimKey: camera.claimKey, propId: propId)
+            } else {
+                continue
+            }
+            pendingStickyPicks[camera.cameraId]?[propId] = nil
+        }
+    }
+
+    private func saveStickyValue(_ value: UInt32, claimKey: String, propId: UInt32) {
+        var sticky = stickyPropertyValues
+        sticky[Self.stickyKey(claimKey, propId)] = value
+        stickyPropertyValues = sticky
+        AppDelegate.log("PtpCameraAgent: sticky prop saved \(claimKey)/0x\(String(propId, radix:16)) = \(value)")
+    }
+
+    /// Send the saved values to the camera, one at a time. All commands for a
+    /// camera share one 64-bit notify slot, so a second command posted before
+    /// the extension has read the first would overwrite it. Each value is
+    /// therefore followed by a wait until the camera reports it, or
+    /// `stickyReplayTimeout`. The extension logs the camera's response code.
+    private func replayStickyValues(cameraId: String, propIds: [UInt32]) {
+        guard let propId = propIds.first,
+              let camera = extCameras[cameraId], stickyApplied.contains(cameraId) else { return }
+        let rest = Array(propIds.dropFirst())
+        guard let savedVal = stickyPropertyValues[Self.stickyKey(camera.claimKey, propId)],
+              pendingStickyPicks[cameraId]?[propId] == nil,   // the user just picked a new value
+              !Self.isControlledByCamera(propId, on: camera),
+              let current = camera.properties[propId],
+              current.value.uint32Value != savedVal else {
+            replayStickyValues(cameraId: cameraId, propIds: rest)
+            return
+        }
+        AppDelegate.log("PtpCameraAgent: replaying sticky prop \(camera.claimKey)/0x\(String(propId, radix:16)) = \(savedVal) (camera has \(current.value))")
+        postPropertyCommand(cameraId: cameraId, propId: propId, value: NSNumber(value: savedVal))
+        waitForReplayedValue(cameraId: cameraId, propId: propId, value: savedVal, rest: rest,
+                             deadline: Date().addingTimeInterval(Self.stickyReplayTimeout))
+    }
+
+    /// True for Sigma settings that the camera sets itself in its current
+    /// exposure mode or with ISO Auto on, so a saved value is not sent.
+    /// Exposure mode and ISO Auto come first in `stickyPropIds`, so the
+    /// camera already reports the restored ones here.
+    private static func isControlledByCamera(_ propId: UInt32, on camera: ExtCamera) -> Bool {
+        guard camera.vendor == .sigma else { return false }
+        let mode = camera.properties[0xF2000400]?.value.uint32Value
+        switch propId {
+        case 0xF1000100: return mode == 1 || mode == 2    // Shutter Speed in P, A
+        case 0xF1000200: return mode == 1 || mode == 3    // Aperture in P, S
+        case 0xF1001000: return camera.properties[0xF1000800]?.value.uint32Value == 1   // ISO
+        // Exposure compensation in M: the camera reports the difference from
+        // the metered exposure there (sigma-ptpy schema.py, CamDataGroup1).
+        case 0xF1002000: return mode == 4
+        default:         return false
+        }
+    }
+
+    private func waitForReplayedValue(cameraId: String, propId: UInt32, value: UInt32,
+                                      rest: [UInt32], deadline: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self = self, let camera = self.extCameras[cameraId],
+                  self.stickyApplied.contains(cameraId) else { return }
+            let current = camera.properties[propId]?.value.uint32Value
+            if current != value {
+                if Date() < deadline {
+                    self.waitForReplayedValue(cameraId: cameraId, propId: propId, value: value,
+                                              rest: rest, deadline: deadline)
+                    return
+                }
+                AppDelegate.log("PtpCameraAgent: sticky prop \(camera.claimKey)/0x\(String(propId, radix:16)) = \(value) not confirmed (camera has \(current.map(String.init) ?? "nothing")), keeping the saved value")
+            }
+            self.replayStickyValues(cameraId: cameraId, propIds: rest)
+        }
     }
 
     // MARK: - Claim Command (agent → extension)
@@ -1113,7 +1216,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         var keys = claimedCameraKeys
         let was = keys.contains(camera.claimKey)
-        if claiming { keys.insert(camera.claimKey) } else { keys.remove(camera.claimKey) }
+        if claiming {
+            keys.insert(camera.claimKey)
+            releasedCameraIds.remove(camera.cameraId)
+        } else {
+            keys.remove(camera.claimKey)
+            // The next claim opens a new session: send the saved values again.
+            releasedCameraIds.insert(camera.cameraId)
+            stickyApplied.remove(camera.cameraId)
+            pendingStickyPicks.removeValue(forKey: camera.cameraId)
+        }
         let changed = was != claiming
         claimedCameraKeys = keys
         AppDelegate.log("PtpCameraAgent: claim announce \(claiming ? "claim" : "release") \(camera.claimKey) changed=\(changed)")
@@ -1408,10 +1520,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             0xD107,   // Metering Mode
         ]
 
+        // Sigma: synthetic IDs from UsbSigmaCamera (DataGroup in the top
+        // byte, field bit in the low 16 bits).
+        let sigmaUiList: [UInt32?] = [
+            0xF2000400,   // Exposure Mode
+            0xF1000200,   // Aperture
+            0xF1000100,   // Shutter Speed
+            0xF1000800,   // ISO Auto
+            0xF1001000,   // ISO
+            0xF1002000,   // Exposure Compensation
+            nil,
+            0xF2000020,   // White Balance
+            0xF3001000,   // Color Mode
+        ]
+
         let uiList: [UInt32?]
         switch vendor {
         case .sony:  uiList = sonyUiList
         case .canon: uiList = canonUiList
+        case .sigma: uiList = sigmaUiList
         default:     uiList = nikonUiList
         }
 
@@ -1782,12 +1909,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             // Remember the user's pick for properties in the sticky list so
             // the value gets reapplied automatically on the next reconnect.
+            // Sigma picks are saved once the camera reports the value.
             if let camera = extCameras[change.cameraId],
                Self.isStickyProperty(propId: change.propertyId, vendor: camera.vendor) {
-                var sticky = stickyPropertyValues
-                sticky[Self.stickyKey(camera.claimKey, change.propertyId)] = change.value.uint32Value
-                stickyPropertyValues = sticky
-                AppDelegate.log("PtpCameraAgent: sticky prop saved \(camera.claimKey)/0x\(String(change.propertyId, radix:16)) = \(change.value)")
+                let value = change.value.uint32Value
+                if camera.vendor == .sigma {
+                    let cameraId = camera.cameraId
+                    pendingStickyPicks[cameraId, default: [:]][change.propertyId] = (value, Date())
+                    // Nothing is republished after a refused write, so look
+                    // once more after the timeout to log and drop the pick.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.stickyPickTimeout + 0.5) { [weak self] in
+                        guard let self = self, let camera = self.extCameras[cameraId] else { return }
+                        self.saveConfirmedStickyPicks(for: camera)
+                    }
+                } else {
+                    saveStickyValue(value, claimKey: camera.claimKey, propId: change.propertyId)
+                }
             }
         }
     }
@@ -2396,11 +2533,24 @@ private let canonExtPropDisplayNames: [UInt32: String] = [
     0xD1B7: "EVF Exposure Preview",
 ]
 
+// Sigma display names for the synthetic IDs in `sigmaUiList`.
+private let sigmaExtPropDisplayNames: [UInt32: String] = [
+    0xF1000100: "Shutter Speed",
+    0xF1000200: "Aperture",
+    0xF1000800: "ISO Auto",
+    0xF1001000: "ISO",
+    0xF1002000: "Exposure Compensation",
+    0xF2000020: "White Balance",
+    0xF2000400: "Exposure Mode",
+    0xF3001000: "Color Mode",
+]
+
 /// Vendor-aware lookup into the display-name tables. Falls back to the
 /// generic (Nikon/standard-PTP) table when the camera-specific table doesn't
 /// know the code.
 func displayName(for propId: UInt32, vendor: ProtocolFamily) -> String? {
     if vendor == .canon, let n = canonExtPropDisplayNames[propId] { return n }
+    if vendor == .sigma, let n = sigmaExtPropDisplayNames[propId] { return n }
     return extPropDisplayNames[propId]
 }
 
