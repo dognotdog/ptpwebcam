@@ -155,6 +155,11 @@ class UsbPtpCameraBase: UsbCameraProtocol {
     /// inside `performStartupTransition` so a subsequent
     /// startLiveView gets a clean budget.
     private var _lvForceStop:  Bool = false
+    /// Set when a vendor gave up on live view (Nikon: NOTLIVEVIEW
+    /// restart budget used up); holds the message for the user. While
+    /// set, `driveLiveViewState` does not start live view. Cleared only
+    /// by a new `.off` → `.on` request in `setDesiredLiveView`.
+    private var _lvGaveUpMessage: String?
 
     /// What the caller wants the LV state to be. Updated by
     /// `setDesiredLiveView` (called from `startLiveView` /
@@ -189,6 +194,8 @@ class UsbPtpCameraBase: UsbCameraProtocol {
         lvStateLock.lock()
         let prior = _desiredLv
         _desiredLv = s
+        // A new request to start gets a fresh try.
+        if prior != s && s == .on { _lvGaveUpMessage = nil }
         lvStateLock.unlock()
         if prior != s {
             cameraLog.fault("desired LV: \(String(describing: prior), privacy: .public) → \(String(describing: s), privacy: .public) (\(reason, privacy: .public))")
@@ -216,15 +223,27 @@ class UsbPtpCameraBase: UsbCameraProtocol {
     /// loops past its retry budget) — they used to write
     /// `stopLv = true` directly, which is no longer valid now
     /// that `stopLv` is computed.
-    func setLvForceStop(_ reason: String) {
+    ///
+    /// Without `gaveUpMessage`, the driver starts live view again after
+    /// the shutdown if it is still wanted. With it, live view stays off
+    /// until a new start request, and the message is shown to the user.
+    func setLvForceStop(_ reason: String, gaveUpMessage: String? = nil) {
         lvStateLock.lock()
         let was = _lvForceStop
         _lvForceStop = true
+        if let gaveUpMessage { _lvGaveUpMessage = gaveUpMessage }
         lvStateLock.unlock()
         if !was {
             cameraLog.fault("LV force-stop latched: \(reason, privacy: .public)")
         }
     }
+
+    /// Non-nil while live view must not start again without a new request.
+    private var liveViewGaveUpMessage: String? {
+        lvStateLock.lock(); defer { lvStateLock.unlock() }
+        return _lvGaveUpMessage
+    }
+
     /// Set by `handleLiveViewTransportError` when it observes
     /// `kIOUSBPipeStalled`. Read at the top of `runLiveViewPhase`
     /// to decide whether to issue `transport.clearStalls()` before
@@ -462,7 +481,8 @@ class UsbPtpCameraBase: UsbCameraProtocol {
     /// DSLR bodies, that the physical mirror has returned to
     /// its down position). Default no-op; vendors with mirrors
     /// override to poll DeviceReady (or equivalent) until the
-    /// camera acks. Called by `performShutdownTransition`
+    /// camera acks. Called by `performShutdownTransition`, and by
+    /// `performStartupTransition` when a start fails,
     /// AFTER STOPLIVEVIEW has been issued, BEFORE `actualLv`
     /// transitions to `.off`. Should have a bounded timeout —
     /// blocking forever stalls the camera queue.
@@ -689,9 +709,25 @@ class UsbPtpCameraBase: UsbCameraProtocol {
             // closing flipped mid-loop, etc.). It's idempotent
             // on the camera side, so an extra invocation is
             // harmless.
+            //
+            // Checked here and not only at the re-queue below: each
+            // desired-state change queues its own driver run, so an
+            // older one can still be waiting after a give-up.
+            if liveViewGaveUpMessage != nil {
+                cameraLog.fault("driveLiveViewState: gave up on live view — waiting for a new start request")
+                return
+            }
             guard performStartupTransition() else { return }
             runFrameLoop()
             performShutdownTransition()
+            // Gave up, and nobody asked again since: tell the user and
+            // stop the CMIO stream, as for a failed start. That sets
+            // desired to `.off`, so reopening the preview is a new
+            // start request.
+            if let message = liveViewGaveUpMessage, !closing {
+                onLiveViewStartFailed?(message)
+                return
+            }
             // The desired flag may have flipped back to .on while
             // we were tearing down (user re-opens the preview
             // before our STOPLIVEVIEW round-trip completes).
@@ -762,6 +798,9 @@ class UsbPtpCameraBase: UsbCameraProtocol {
             // bailing. Idempotent on the camera if it was never
             // actually in LV.
             _ = stopLiveViewSession()
+            // Same post-STOP hook as the shutdown transition: Nikon
+            // restores RecordingMedia there. No-op for other vendors.
+            confirmLiveViewSettled()
             setActualLiveView(.off)
             onLiveViewStartFailed?(reason)
             return false
@@ -799,9 +838,12 @@ class UsbPtpCameraBase: UsbCameraProtocol {
         }
         // Vendor-side confirmation that the mirror has dropped /
         // the firmware finished its post-STOP work. DSLRs need
-        // this — the mirror takes 200-400 ms physically. Z-series
-        // and mirrorless bodies make this a no-op via their
-        // override returning immediately.
+        // this — the mirror takes 200-400 ms physically. Only
+        // UsbNikonCamera overrides the hook; it polls DeviceReady
+        // on every Nikon body, mirrorless included, for up to
+        // 1.5 s, then restores RecordingMedia, retrying for up to
+        // another 1.5 s if the body is busy. For other vendors it
+        // is a no-op.
         confirmLiveViewSettled()
         setActualLiveView(.off)
     }
