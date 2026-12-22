@@ -323,19 +323,18 @@ private func formatCanonExtProp(_ value: NSNumber, propId: UInt32) -> String? {
 
 // MARK: - Panasonic Lumix formatters
 //
-// Panasonic uses 32-bit property codes (PTP_DPC_PANASONIC_* — e.g.
-// 0x02000020 for ISO, 0x02000050 for WhiteBalance). The value encodings
-// are LESS documented than Canon's. That's fine
-// for the UI when the value happens to be human-readable (ISO 800 → "800"),
-// but useless for opaque mode codes.
-//
-// For numeric properties where the encoding is plausibly the same
-// as Sony/Nikon (shutter-speed as `(num<<16)|den`, aperture as f-number
-// ×100, exposure bias signed Int16 × 0.001 EV) we decode them, marked
-// with a `?` suffix on values we couldn't reasonably decode so the user
-// knows it's a best-guess rather than a verified mapping.
+// Panasonic uses 32-bit property codes (PTP_DPC_PANASONIC_*, e.g.
+// 0x02000020 for ISO). A setting is read through one code and written
+// through the next (0x02000021 ISO_Param), with the same encoding.
+// Sources for ISO, shutter, aperture, white balance and exposure, which
+// agree where they overlap: libgphoto2 config.c (_get/_put_Panasonic_*,
+// panasonic_wbtable), tethr core/src/TethrPTPUSB/TethrPanasonic.ts and
+// lumix-lut-tools lumix/settings.py. Checked against tethr's recorded
+// DC-S9 replies (core/src/test/fixtures/panasonicS9.json).
 
-/// PTP_DPC_PANASONIC_WhiteBalance enum value names.
+/// PTP_DPC_PANASONIC_WhiteBalance values. Names from libgphoto2
+/// config.c panasonic_wbtable; tethr and lumix-lut-tools use the same
+/// codes. tethr leaves 0x8009 and 0x800A out.
 private let panasonicWhiteBalanceTable: [UInt32: String] = [
     0x0002: "Auto",         0x0004: "Daylight",
     0x0005: "Fluorescent",  0x0006: "Tungsten",
@@ -350,31 +349,76 @@ private let panasonicWhiteBalanceTable: [UInt32: String] = [
     0x8014: "Auto (Cool)",  0x8015: "Auto (Warm)",
 ]
 
+/// Panasonic shutter speed. Bit 31 clear: the value / 1000 is the
+/// denominator (60000 = 1/60). Bit 31 set: the rest / 1000 is seconds.
+/// 0xFFFFFFFF is bulb (libgphoto2, tethr); tethr also reads 0xFFFFFFFE
+/// as bulb (the S9 lists it) and 0x0FFFFFFF as auto.
+func formatPanasonicShutterSpeed(_ v: UInt32) -> String {
+    switch v {
+    case 0xFFFF_FFFF, 0xFFFF_FFFE: return "Bulb"
+    case 0x0FFF_FFFF:              return "Auto"
+    case 0:                        return "—"   // libgphoto2 then reads the value again
+    default: break
+    }
+    if v & 0x8000_0000 != 0 {
+        let ms = v & 0x7FFF_FFFF
+        return ms % 1000 == 0 ? "\(ms / 1000)\"" : String(format: "%.1f\"", Double(ms) / 1000)
+    }
+    return v % 1000 == 0 ? "1/\(v / 1000)" : String(format: "1/%.1f", Double(v) / 1000)
+}
+
+/// Panasonic aperture: f-number × 10 (63 = f/6.3). tethr writes 0 for auto.
+func formatPanasonicAperture(_ v: UInt32) -> String {
+    if v == 0 { return "Auto" }
+    if v >= 100, v % 10 == 0 { return "f/\(v / 10)" }
+    return String(format: "f/%.1f", Double(v) / 10)
+}
+
+/// Panasonic exposure compensation: thirds of a stop in the low 15 bits,
+/// bit 15 set for negative (0x8002 = -2/3 EV).
+func formatPanasonicExposure(_ v: UInt32) -> String {
+    let thirds = Int(v & 0x7FFF)
+    if thirds == 0 { return "0.0 EV" }
+    let signed = (v & 0x8000) != 0 ? -thirds : thirds
+    return String(format: "%+.1f EV", Double(signed) / 3.0)
+}
+
+/// Aperture values to list in the menu. The S9 lists apertures in 0.1
+/// steps (67 values in tethr's recorded reply), so keep the standard
+/// third stops, the lowest (widest) value, auto (0) and the current one.
+func panasonicApertureMenuValues(_ values: [NSNumber], current: NSNumber) -> [NSNumber] {
+    // Standard third-stop f-numbers × 10, f/1.0 to f/90.
+    let thirdStops: Set<UInt32> = [
+        10, 11, 12, 14, 16, 18, 20, 22, 25, 28, 32, 35, 40, 45, 50, 56, 63, 71,
+        80, 90, 100, 110, 130, 140, 160, 180, 200, 220, 250, 290, 320, 360,
+        400, 450, 510, 570, 640, 720, 810, 900,
+    ]
+    let lowest = values.map { $0.uint32Value }.filter { $0 != 0 }.min()
+    let cur = current.uint32Value
+    return values.filter { n in
+        let v = n.uint32Value
+        return v == 0 || v == cur || v == lowest || thirdStops.contains(v)
+    }
+}
+
 private func formatPanasonicExtProp(_ value: NSNumber, propId: UInt32) -> String? {
     let v = value.uint32Value
     switch propId {
-    // 0x02000020 ISO, 0x02000021 ISO_Param — both values are raw ISO
-    // integers.
+    // 0x02000020 ISO, 0x02000021 ISO_Param: the ISO number.
+    // 0xFFFFFFFF is auto (all three sources); tethr also reads
+    // 0xFFFFFFFE as auto and calls it i-ISO.
     case 0x02000020, 0x02000021:
-        if v == 0xFFFFFFFF || v == 0 { return "Auto" }
+        if v == 0xFFFF_FFFF { return "Auto" }
+        if v == 0xFFFF_FFFE { return "Auto (i-ISO)" }
         return "ISO \(v)"
     // 0x02000022 ISO upper limit — same encoding as ISO itself.
     case 0x02000022:
         return v == 0 ? "—" : "ISO \(v)"
-    // 0x02000030 ShutterSpeed, 0x02000031 ShutterSpeed_Param —
-    // encoding inferred to be Sony-style `(num<<16)|den`. NOT VERIFIED on
-    // a real Lumix body; if a dump shows different numbers, remove the
-    // decoder and let it fall through to raw int below.
     case 0x02000030, 0x02000031:
-        if v == 0 || v == 0xFFFFFFFF { return "—" }
-        return formatNikonShutterSpeed(v) + " ?"
-    // 0x02000040 Aperture, 0x02000041 Aperture_Param — likewise inferred
-    // to be f-number × 100. Untested.
+        return formatPanasonicShutterSpeed(v)
     case 0x02000040, 0x02000041:
-        if v == 0 || v == 0xFFFE || v == 0xFFFF { return "—" }
-        return String(format: "f/%.1f ?", Double(v) * 0.01)
-    // 0x02000050 WhiteBalance — verified enum table.
-    case 0x02000050:
+        return formatPanasonicAperture(v)
+    case 0x02000050, 0x02000051:
         return panasonicWhiteBalanceTable[v]
             ?? String(format: "WB ?(0x%04x)", v)
     // 0x02000052 WhiteBalance_KSet — Kelvin temperature (UInt16 typically).
@@ -385,13 +429,8 @@ private func formatPanasonicExtProp(_ value: NSNumber, propId: UInt32) -> String
     case 0x02000053, 0x02000054, 0x02000055:
         let signed = (v & 0x8000) != 0 ? -Int(v & 0x7FFF) : Int(v & 0x7FFF)
         return signed >= 0 ? "+\(signed)" : "\(signed)"
-    // 0x02000060 Exposure / 0x02000061 Exposure_Param — exposure bias.
-    // Inferred encoding: signed Int16 in 1/3 EV steps (matches Panasonic's
-    // dial granularity). Without test data this is a guess; raw fallback
-    // would just show the integer.
     case 0x02000060, 0x02000061:
-        let i16 = Int16(bitPattern: UInt16(v & 0xFFFF))
-        return String(format: "%+.1f EV ?", Double(i16) / 3.0)
+        return formatPanasonicExposure(v)
     default:
         return nil
     }

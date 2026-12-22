@@ -1584,12 +1584,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             0xF3001000,   // Color Mode
         ]
 
+        // Panasonic: read codes (UsbPanasonicCamera writes through the
+        // matching write codes). Experimental: not tested on a camera.
+        let panasonicUiList: [UInt32?] = [
+            0x02000040,   // Aperture
+            0x02000030,   // Shutter Speed
+            0x02000020,   // ISO
+            0x02000060,   // Exposure Compensation
+            nil,
+            0x02000050,   // White Balance
+        ]
+
         let uiList: [UInt32?]
         switch vendor {
-        case .sony:  uiList = sonyUiList
-        case .canon: uiList = canonUiList
-        case .sigma: uiList = sigmaUiList
-        default:     uiList = nikonUiList
+        case .sony:      uiList = sonyUiList
+        case .canon:     uiList = canonUiList
+        case .sigma:     uiList = sigmaUiList
+        case .panasonic: uiList = panasonicUiList
+        default:         uiList = nikonUiList
+        }
+
+        // Panasonic controls are untested: say so above them.
+        if vendor == .panasonic,
+           panasonicUiList.contains(where: { $0.map { camera.properties[$0] != nil } ?? false }) {
+            let header = NSMenuItem(title: "  Experimental controls", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
         }
 
         // Still/video mode filtering (Nikon only; not needed for Sony or Canon).
@@ -1721,7 +1741,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Enum list (discrete values).
-        if let enumValues = prop.enumValues, !enumValues.isEmpty {
+        if let allValues = prop.enumValues, !allValues.isEmpty {
+            // Panasonic lists apertures in 0.1 steps: show third stops only.
+            let enumValues = (vendor == .panasonic && propId == 0x02000040)
+                ? panasonicApertureMenuValues(allValues, current: prop.value)
+                : allValues
             let submenu = NSMenu()
             for enumVal in enumValues {
                 let valStr = formatExtPropRaw(enumVal, propId: propId, vendor: vendor)
@@ -2595,12 +2619,22 @@ private let sigmaExtPropDisplayNames: [UInt32: String] = [
     0xF3001000: "Color Mode",
 ]
 
+/// Panasonic read codes (see `panasonicUiList`).
+private let panasonicExtPropDisplayNames: [UInt32: String] = [
+    0x02000020: "ISO",
+    0x02000030: "Shutter Speed",
+    0x02000040: "Aperture",
+    0x02000050: "White Balance",
+    0x02000060: "Exposure Compensation",
+]
+
 /// Vendor-aware lookup into the display-name tables. Falls back to the
 /// generic (Nikon/standard-PTP) table when the camera-specific table doesn't
 /// know the code.
 func displayName(for propId: UInt32, vendor: ProtocolFamily) -> String? {
     if vendor == .canon, let n = canonExtPropDisplayNames[propId] { return n }
     if vendor == .sigma, let n = sigmaExtPropDisplayNames[propId] { return n }
+    if vendor == .panasonic, let n = panasonicExtPropDisplayNames[propId] { return n }
     return extPropDisplayNames[propId]
 }
 
