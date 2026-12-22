@@ -237,11 +237,12 @@ private let canonShutterTable: [UInt32: String] = [
     0xa0: "1/8000",0xa3: "1/10000",  0xa5: "1/12800",  0xa8: "1/16000",
 ]
 
-// Canon EOS WB-mode codes. Two slots use this enum:
-//   • 0xD10A — still WB (mode codes when not in Color Temp; K values
-//     when in Color Temp)
+// Canon EOS WB-mode codes (Canon EDSDK WhiteBalance values). Two
+// slots use this enum:
+//   • 0xD109 — still WB mode
 //   • 0xD1B4 — EVF (live-view) WB mode (mode codes only; no Color
 //     Temp entry in this enum)
+// 0xD10A is the still colour temperature in Kelvin.
 // R-series adds 0x17 = "AWB White Priority" alongside the legacy
 // 0 = "Auto" (which Canon now calls "AWB Ambience Priority"); both
 // are real auto modes with different temperature biases.
@@ -252,6 +253,16 @@ private let canonWhiteBalanceTable: [UInt32: String] = [
     9: "Color Temperature", 10: "PC-1", 11: "PC-2", 12: "PC-3",
     15: "AWB White",
     0x17: "AWB White",
+]
+
+// Canon EOS Picture Style codes (0xD110), as defined by the Canon
+// EDSDK PictureStyle constants.
+private let canonPictureStyleTable: [UInt32: String] = [
+    0x81: "Standard", 0x82: "Portrait", 0x83: "Landscape",
+    0x84: "Neutral",  0x85: "Faithful", 0x86: "Monochrome",
+    0x87: "Auto",     0x88: "Fine Detail",
+    0x21: "User Def. 1", 0x22: "User Def. 2", 0x23: "User Def. 3",
+    0x41: "PC 1", 0x42: "PC 2", 0x43: "PC 3",
 ]
 
 private let canonFocusModeTable: [UInt32: String] = [
@@ -285,14 +296,18 @@ private func formatCanonExtProp(_ value: NSNumber, propId: UInt32) -> String? {
     case 0xD105: return canonExposureModeTable[v]  ?? "Mode ?(0x\(String(v, radix: 16)))"
     case 0xD107: return canonMeteringModeTable[v]  ?? "Meter ?(0x\(String(v, radix: 16)))"
     case 0xD108: return canonFocusModeTable[v]     ?? "Focus ?(0x\(String(v, radix: 16)))"
-    // 0xD10A on Canon EOS DSLRs reports the WB COLOR TEMPERATURE (Kelvin)
-    // as the current value when the WB mode is set to "Color Temp", not a
-    // WB mode code. The whole enum range is Kelvin values (2500..10000K).
+    // 0xD10A is the still colour temperature in Kelvin (the still WB
+    // mode is 0xD109). Small values fall back to the WB-mode names,
+    // as before.
     case 0xD10A:
         if v >= 1000 && v <= 12000 { return "\(v) K" }
         return canonWhiteBalanceTable[v] ?? "WB ?(0x\(String(v, radix: 16)))"
+    case 0xD109:
+        return canonWhiteBalanceTable[v] ?? "WB ?(0x\(String(v, radix: 16)))"
+    case 0xD110:
+        return canonPictureStyleTable[v] ?? "Style ?(0x\(String(v, radix: 16)))"
     // EVF WB Mode (live-view WB selector). Mode-code enum only —
-    // shares value names with 0xD10A's mode codes.
+    // same value names as 0xD109.
     case 0xD1B4:
         return canonWhiteBalanceTable[v] ?? "WB ?(0x\(String(v, radix: 16)))"
     case 0xD1B6: return v >= 1000 && v <= 12000 ? "\(v) K" : "EVF CT ?(0x\(String(v, radix: 16)))"

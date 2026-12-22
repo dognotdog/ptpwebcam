@@ -41,7 +41,18 @@ private let canonUiProperties: [(id: UInt32, dataType: UInt16)] = [
     (0xD105, 6),    // Auto Exposure
     (0xD107, 6),    // Metering Mode
     (0xD108, 6),    // Focus Mode
-    (0xD10A, 6),    // White Balance
+    // 0xD109 is the still WB mode: in the compatibility-report dumps in
+    // this repo's GitHub issues (#59, #95, #97, #122, #127, #131) its
+    // value equals EVF White Balance (0xD1B4). Where a dump lists its
+    // enum (#59, #95, #122) the codes are 0–6 and 8, without 9. Code
+    // 9 = Color Temp comes from the Canon EDSDK WhiteBalance constants,
+    // not from the dumps.
+    // 0xD10A is named ColorTemperature in libgphoto2 (ptp.h), and the
+    // Canon EDSDK has a ColorTemperature property too. The dumps show no
+    // Kelvin value: it is 0 in #95, #97 and #122 and absent in #59, #127
+    // and #131.
+    (0xD109, 6),    // White Balance (still WB mode)
+    (0xD10A, 6),    // Color Temperature (Kelvin)
     // WB fine-tune offsets (signed, neutral at 0; range ±9 stops on
     // most EOS bodies). Names match libgphoto2 PTP_DPC_CANON_EOS_*
     // codes — though Canon flips the "A" / "B" axis labels relative
@@ -53,7 +64,10 @@ private let canonUiProperties: [(id: UInt32, dataType: UInt16)] = [
     // mode picker switches the camera to e.g. Daylight or Auto.
     (0xD10C, 5),    // WB Adjust A (amber-blue, signed)
     (0xD10D, 5),    // WB Adjust B (green-magenta, signed)
-    (0xD129, 6),    // Picture Style
+    // Picture Style is 0xD110: in the same dumps its value is a Canon
+    // EDSDK PictureStyle code (0x81 Standard … 0x87 Auto, 0x21–0x23
+    // User Def. 1–3). Only #59, #95 and #122 list its allowed values.
+    (0xD110, 6),    // Picture Style
     (0xD12C, 6),    // LV Eye Detect
     (0xD1B0, 6),    // EVF Output Device
     (0xD1B1, 6),    // EVF Mode
@@ -312,6 +326,7 @@ final class UsbCanonCamera: UsbPtpCameraBase {
                     propertyId: prop.propertyId, dataType: prop.dataType,
                     writable: true, value: prop.value, enumValues: synth,
                     rangeMin: nil, rangeMax: nil, rangeStep: nil)
+                synthesizedEnumIds.insert(propId)
                 synthCount += 1
             }
             // Diagnostic: log each UI prop's value + enum count so we can
@@ -331,6 +346,10 @@ final class UsbCanonCamera: UsbPtpCameraBase {
         cameraLog.fault("  got: \(filteredIds, privacy: .public)")
         cameraLog.fault("  missing: \(missing, privacy: .public)")
         discoveredProperties = filtered
+        // The caller publishes this whole set.
+        for propId in Self.wbModePropIds {
+            publishedWbModes[propId] = filtered[propId]?.value
+        }
         return discoveredProperties
     }
 
@@ -555,6 +574,7 @@ final class UsbCanonCamera: UsbPtpCameraBase {
         // Safe to call GetEvent now that performVendorConnect issued
         // SetRequestOLCInfoGroup to prep the camera's event queue.
         pollGetEvent()
+        publishWbModesIfChanged()
 
         // EOS bodies soft-lock the SetPropValueEx code path after
         // ~30 s of tethered live view without a heartbeat —
@@ -568,6 +588,48 @@ final class UsbCanonCamera: UsbPtpCameraBase {
             keepAliveCounter = 0
             _ = sendCanonCommand(PTP_CMD_CANON_KEEPDEVICEON)
         }
+    }
+
+    // MARK: - WB mode publishing
+
+    /// Still WB mode (0xD109) and live-view WB mode (0xD1B4). Setting one
+    /// also writes the other, and the agent shows the Color Temp chip
+    /// based on 0xD109, so it needs the current value of both.
+    private static let wbModePropIds: [UInt32] = [0xD109, 0xD1B4]
+
+    /// WB mode values last sent to the agent.
+    private var publishedWbModes: [UInt32: NSNumber] = [:]
+
+    /// Properties whose enum is our own fallback list
+    /// (`canonHardcodedEnum`), not one reported by the camera.
+    private var synthesizedEnumIds: Set<UInt32> = []
+
+    /// False only when the camera itself reported a list of allowed values
+    /// for `propId` and `value` isn't in it.
+    private func cameraMayAccept(_ value: UInt32, for propId: UInt32) -> Bool {
+        guard !synthesizedEnumIds.contains(propId),
+              let allowed = discoveredProperties[propId]?.enumValues else { return true }
+        return allowed.contains { $0.uint32Value == value }
+    }
+
+    /// Send the given properties' current values to the agent.
+    private func publishProperties(_ propIds: [UInt32]) {
+        var props: [UInt32: UsbCameraProperty] = [:]
+        for propId in propIds {
+            guard let prop = discoveredProperties[propId] else { continue }
+            props[propId] = prop
+            if Self.wbModePropIds.contains(propId) { publishedWbModes[propId] = prop.value }
+        }
+        if !props.isEmpty { onPropertiesDiscovered?(props) }
+    }
+
+    /// Publish a WB mode that GetEvent reported as changed, e.g. on the
+    /// camera body. Compares with the last published value, not the value
+    /// before this poll, because property sets drain the event queue too.
+    private func publishWbModesIfChanged() {
+        publishProperties(Self.wbModePropIds.filter {
+            discoveredProperties[$0]?.value != publishedWbModes[$0]
+        })
     }
 
     @discardableResult
@@ -673,6 +735,7 @@ final class UsbCanonCamera: UsbPtpCameraBase {
                     enumValues: values.isEmpty ? nil : values,
                     rangeMin: nil, rangeMax: nil, rangeStep: nil)
                 discoveredProperties[propId] = updated
+                synthesizedEnumIds.remove(propId)
             }
 
         default:
@@ -726,18 +789,30 @@ final class UsbCanonCamera: UsbPtpCameraBase {
             let rsp = setPropertyEos(propId: pending.propId, value: pending.value)
             // WB-mode dual-write: on R-series bodies the "EVF White
             // Balance" mode slot at 0xD1B4 returns 0x2019 (DeviceBusy)
-            // when the still WB (0xD10A) is in Color Temperature mode
-            // — the body refuses to change the LV-WB mode while
-            // 0xD10A is driving it from a K value. Conversely, when
-            // the user picks a non-CT mode the still-WB slot needs to
-            // be moved out of Color-Temp too, or it will keep
-            // overriding the LV. So write both in lockstep whenever
-            // either takes a mode-code value (≤ 0xFF).
-            if (pending.propId == 0xD1B4 || pending.propId == 0xD10A)
+            // when the still WB is in Color Temperature mode. When the
+            // user picks a non-CT mode the still-WB slot needs to be
+            // moved out of Color-Temp too, or it will keep overriding
+            // the LV. So write both mode slots. The still WB mode slot
+            // is 0xD109 (see `canonUiProperties`); 0xD10A is the colour
+            // temperature, not a mode code.
+            //
+            // Order: the picked property is written first, then its
+            // mirror. For a pick on 0xD1B4 that means 0xD1B4 first,
+            // then 0xD109. Given the refusal described above, the
+            // 0xD1B4 write can fail when leaving Color Temp, and it is
+            // not retried after 0xD109 has changed.
+            //
+            // The mirror write is skipped when the camera's own list for
+            // that slot doesn't include the value.
+            if (pending.propId == 0xD1B4 || pending.propId == 0xD109)
                && pending.value <= 0xFF {
-                let mirrorId: UInt32 = pending.propId == 0xD1B4 ? 0xD10A : 0xD1B4
-                let mirrorRsp = setPropertyEos(propId: mirrorId, value: pending.value)
-                cameraLog.fault("WB mirror SET 0x\(String(mirrorId, radix:16), privacy: .public)=\(pending.value, privacy: .public) → 0x\(String(mirrorRsp, radix:16), privacy: .public) (primary rsp=0x\(String(rsp, radix:16), privacy: .public))")
+                let mirrorId: UInt32 = pending.propId == 0xD1B4 ? 0xD109 : 0xD1B4
+                if cameraMayAccept(pending.value, for: mirrorId) {
+                    let mirrorRsp = setPropertyEos(propId: mirrorId, value: pending.value)
+                    cameraLog.fault("WB mirror SET 0x\(String(mirrorId, radix:16), privacy: .public)=\(pending.value, privacy: .public) → 0x\(String(mirrorRsp, radix:16), privacy: .public) (primary rsp=0x\(String(rsp, radix:16), privacy: .public))")
+                } else {
+                    cameraLog.fault("WB mirror SET 0x\(String(mirrorId, radix:16), privacy: .public)=\(pending.value, privacy: .public) skipped — not in the camera's list (primary rsp=0x\(String(rsp, radix:16), privacy: .public))")
+                }
             }
         }
         // Canon EOS doesn't issue a PROPVALCHANGED event automatically after a
@@ -747,10 +822,20 @@ final class UsbCanonCamera: UsbPtpCameraBase {
         // This is the missing step that makes a 0x2001 ACK actually visible
         // as a value change in the menu after the user clicks.
         if pending.propId >= 0x9000 {
+            // A WB mode set also wrote the other WB mode slot (above), so
+            // refresh and republish both.
+            var refreshIds = [pending.propId]
+            if Self.wbModePropIds.contains(pending.propId) {
+                refreshIds += Self.wbModePropIds.filter {
+                    $0 != pending.propId && discoveredProperties[$0] != nil
+                }
+            }
             // re-request the property to force the
             // camera to emit a fresh PROPVALCHANGED with the new value.
             if supportedOps.contains(PTP_CMD_CANON_REQUESTPROPVAL) {
-                _ = sendCanonCommand(PTP_CMD_CANON_REQUESTPROPVAL, params: [pending.propId])
+                for propId in refreshIds {
+                    _ = sendCanonCommand(PTP_CMD_CANON_REQUESTPROPVAL, params: [propId])
+                }
             }
             // Then drain — events arrive in the next GetEvent batch.
             _ = pollGetEvent { [self] propId, value in
@@ -761,9 +846,7 @@ final class UsbCanonCamera: UsbPtpCameraBase {
             // Republish current value to the agent so the menu reflects
             // whatever the camera actually has now (which may differ from
             // what we asked for if the camera silently substituted).
-            if let prop = discoveredProperties[pending.propId] {
-                onPropertiesDiscovered?([pending.propId: prop])
-            }
+            publishProperties(refreshIds)
         } else if let updated = getDevicePropDesc(pending.propId) {
             discoveredProperties[pending.propId] = updated
             onPropertiesDiscovered?([pending.propId: updated])
@@ -817,7 +900,7 @@ private func canonHardcodedEnum(propId: UInt32) -> [NSNumber]? {
     case 0xD103: return canonIsoCodes.map          { NSNumber(value: $0) }
     case 0xD107: return canonMeteringModeCodes.map { NSNumber(value: $0) }
     case 0xD108: return canonFocusModeCodes.map    { NSNumber(value: $0) }
-    case 0xD10A: return canonWhiteBalanceCodes.map { NSNumber(value: $0) }
+    case 0xD109: return canonWhiteBalanceCodes.map { NSNumber(value: $0) }
     default: return nil
     }
 }

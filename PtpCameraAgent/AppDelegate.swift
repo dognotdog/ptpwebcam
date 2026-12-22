@@ -1390,17 +1390,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             0xD103,   // ISO
             0xD102,   // Shutter Speed
             nil,
-            // Canon EOS exposes three WB-related slots; surface all
-            // three. 0xD1B4 is the live-view WB MODE selector
-            // (Auto / Daylight / Cloudy / ... — actual mode codes).
-            // 0xD10A is the still-capture WB; in Color-Temp mode it
-            // reports the Kelvin value. 0xD1B6 is the live-view
+            // Canon EOS exposes four WB-related slots; surface all
+            // four. 0xD1B4 is the live-view WB MODE selector
+            // (Auto / Daylight / Cloudy / ... — actual mode codes) and
+            // 0xD109 the still-capture one. 0xD10A is the still-capture
+            // colour temperature in Kelvin. 0xD1B6 is the live-view
             // Kelvin override for the preview. See
             // `formatCanonExtProp` in `PropertyFormatter.swift` for
             // how each is decoded.
             0xD1B4,   // WB Mode (live view)
-            0xD10A,   // WB Still / CT
+            0xD109,   // WB Mode (still)
+            0xD10A,   // WB Still Color Temperature
             0xD1B6,   // EVF Color Temperature
+            0xD110,   // Picture Style
             0xD104,   // Exposure Bias
             0xD108,   // Focus Mode
             0xD107,   // Metering Mode
@@ -2382,8 +2384,9 @@ private let canonExtPropDisplayNames: [UInt32: String] = [
     0xD105: "Exposure Mode",
     0xD107: "Metering Mode",
     0xD108: "Focus Mode",
+    0xD109: "WB Mode (Still)",
     0xD10A: "WB Color Temp",
-    0xD129: "Picture Style",
+    0xD110: "Picture Style",
     0xD12C: "LV Eye Detect",
     0xD1B0: "EVF Output Device",
     0xD1B1: "EVF Mode",

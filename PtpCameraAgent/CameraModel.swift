@@ -118,10 +118,9 @@ enum SemanticCameraProperty: CaseIterable {
         // actually tracks is the "EVF White Balance" at 0xD1B4 —
         // writable enum of mode codes (Auto / Daylight / Cloudy /
         // Tungsten / Fluorescent / Flash / Custom / Shade / AWB
-        // White Priority). The other Canon WB-related slot, 0xD10A,
-        // is the still-capture WB which on R-series only exposes its
-        // K values when the body is in "Color Temp" mode — so we
-        // surface it as a separate CT chip via
+        // White Priority). The still-capture WB mode is 0xD109 and
+        // its colour temperature (Kelvin) is 0xD10A — we surface the
+        // CT as a separate chip via
         // `whiteBalanceTunePropertyIds()` + `isColorTemperatureProperty`.
         case .whiteBalance:         return [0x5005, 0xD1B4]
         // Nikon-specific AF Mode (Single / Continuous / Auto-Select)
@@ -200,7 +199,7 @@ extension ExtCamera {
     /// `PtpWebcamCameraExtension/UsbCanonCamera.swift`.
     private static let canonOnlyPropertyIds: Set<UInt32> = [
         0xD101, 0xD102, 0xD103, 0xD104, 0xD105,
-        0xD107, 0xD108, 0xD10A, 0xD129, 0xD12C,
+        0xD107, 0xD108, 0xD109, 0xD10A, 0xD110, 0xD12C,
         0xD1B0, 0xD1B1, 0xD1B2, 0xD1B4, 0xD1B6, 0xD1B7,
     ]
 
@@ -813,15 +812,21 @@ extension ExtCamera {
         // Canon EOS: surface the EVF Color Temperature (0xD1B6) and
         // the WB fine-tune offsets (0xD10C amber-blue, 0xD10D green-
         // magenta) as sub-chips when the body actually exposes them.
-        // CT is only relevant in Color-Temp WB mode — gate it on
-        // the still-WB slot (0xD10A) reporting a K value (≥ 1000)
-        // rather than a small mode code. The tune offsets are
+        // CT is only relevant in Color-Temp WB mode — gate it on the
+        // still WB mode (0xD109) being 9, the Canon EDSDK code for
+        // Color Temperature. Bodies that don't report 0xD109 keep the
+        // older test of 0xD10A reading a K value (≥ 1000). The tune
+        // offsets are
         // always shown when present; the camera reports them as
         // read-only in CT mode and writable in mode-based WB modes,
         // and the chip pill renders correctly either way.
         if vendor == .canon {
-            let inColorTemp =
-                (properties[0xD10A]?.value.uint32Value ?? 0) >= 1000
+            let inColorTemp: Bool
+            if let stillWbMode = properties[0xD109]?.value.uint32Value {
+                inColorTemp = stillWbMode == 9
+            } else {
+                inColorTemp = (properties[0xD10A]?.value.uint32Value ?? 0) >= 1000
+            }
             if inColorTemp, let ctId = canonColorTemperaturePropertyId {
                 result.append(ctId)
             }
