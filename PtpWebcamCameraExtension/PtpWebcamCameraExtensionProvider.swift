@@ -315,6 +315,13 @@ class PtpWebcamCameraExtensionProviderSource: NSObject, CMIOExtensionProviderSou
 
 	// USB cameras keyed by cameraId — opened on claim.
 	private var usbCameras: [String: any UsbCameraProtocol] = [:]
+	/// Cameras whose close() cleanup (STOPLIVEVIEW, CLOSE_SESSION, closing
+	/// the USB interface) has not finished yet. Main queue only.
+	private var cleanupPending: Set<String> = []
+	/// Claims that arrived while `cleanupPending` held the camera; run
+	/// when the cleanup finishes, so the old cleanup can't close the new
+	/// session. Main queue only.
+	private var claimAfterCleanup: Set<String> = []
 
 	// Camera IDs that received a streaming-start request before the USB camera was ready.
 	private var pendingLiveViewStart: Set<String> = []
@@ -764,6 +771,11 @@ class PtpWebcamCameraExtensionProviderSource: NSObject, CMIOExtensionProviderSou
 		darwin_notify_get_state(slotToken, &cmd)
 
 		if cmd == 1 {
+			if cleanupPending.contains(cameraId) {
+				PtpWebcamCameraExtensionProviderSource.log("handleClaimCommand: claim for \(cameraId) waits for the previous session to close")
+				claimAfterCleanup.insert(cameraId)
+				return
+			}
 			guard usbCameras[cameraId] == nil,
 				  let deviceSource = deviceSources[cameraId],
 				  let identity = cameraIdentity[cameraId] else { return }
@@ -775,9 +787,27 @@ class PtpWebcamCameraExtensionProviderSource: NSObject, CMIOExtensionProviderSou
 			}
 		} else if cmd == 2 {
 			PtpWebcamCameraExtensionProviderSource.log("handleClaimCommand: releasing \(cameraId)")
-			usbCameras.removeValue(forKey: cameraId)?.close()
+			claimAfterCleanup.remove(cameraId)
+			if let camera = usbCameras.removeValue(forKey: cameraId) {
+				closeCamera(camera, cameraId: cameraId, slotToken: slotToken)
+			}
 			cameraProperties.removeValue(forKey: cameraId)
 			publishCameraConnected(cameraId: cameraId)
+		}
+	}
+
+	/// close() a camera and note it in `cleanupPending` until the cleanup
+	/// has run. A claim that came in meanwhile is handled then, with
+	/// `slotToken` (nil after an unplug: nothing to claim).
+	private func closeCamera(_ camera: any UsbCameraProtocol, cameraId: String, slotToken: Int32?) {
+		cleanupPending.insert(cameraId)
+		camera.close { [weak self] in
+			guard let self else { return }
+			self.cleanupPending.remove(cameraId)
+			PtpWebcamCameraExtensionProviderSource.log("closeCamera: cleanup finished for \(cameraId)")
+			if self.claimAfterCleanup.remove(cameraId) != nil, let slotToken {
+				self.handleClaimCommand(cameraId: cameraId, slotToken: slotToken)
+			}
 		}
 	}
 
@@ -1320,8 +1350,9 @@ extension PtpWebcamCameraExtensionProviderSource: PtpCameraAgentDelegateProtocol
 	func cameraDisconnected(_ cameraId: String) {
 		PtpWebcamCameraExtensionProviderSource.log("cameraDisconnected: \(cameraId)")
 		pendingLiveViewStart.remove(cameraId)
+		claimAfterCleanup.remove(cameraId)
 		if let camera = usbCameras.removeValue(forKey: cameraId) {
-			camera.close()
+			closeCamera(camera, cameraId: cameraId, slotToken: nil)
 		}
 		cameraProperties.removeValue(forKey: cameraId)
 		cameraIdentity.removeValue(forKey: cameraId)

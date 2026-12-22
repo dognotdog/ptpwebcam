@@ -112,6 +112,13 @@ class UsbPtpCameraBase: UsbCameraProtocol {
     // iteration before the closing check trips.
     var closing     = false
 
+    /// close() bookkeeping, under `closeLock`: whether close() was called,
+    /// whether its cleanup has finished, and the completions waiting for it.
+    private let closeLock = NSLock()
+    private var closeRequested = false
+    private var cleanupDone = false
+    private var closeCompletions: [() -> Void] = []
+
     // MARK: - Live-view state machine
     //
     // The live-view lifecycle is modeled as two enums:
@@ -345,7 +352,20 @@ class UsbPtpCameraBase: UsbCameraProtocol {
         setDesiredLiveView(.off, reason: "stopLiveView()")
     }
 
-    final func close() {
+    final func close(completion: (() -> Void)? = nil) {
+        closeLock.lock()
+        if cleanupDone {
+            closeLock.unlock()
+            if let completion { DispatchQueue.main.async(execute: completion) }
+            return
+        }
+        if let completion { closeCompletions.append(completion) }
+        let first = !closeRequested
+        closeRequested = true
+        closeLock.unlock()
+        // A second call only waits for the cleanup the first one queued.
+        guard first else { return }
+
         closing = true
         // close() drives LV to off regardless of what the user
         // asked for. The driver checks `closing` first and runs
@@ -353,10 +373,25 @@ class UsbPtpCameraBase: UsbCameraProtocol {
         // isn't already `.off`, which catches the failure mode
         // where a CMIO disconnect, USB unplug, or process
         // teardown skipped the normal STOPLIVEVIEW.
-        queue.async { [weak self] in
-            guard let self = self else { return }
+        //
+        // `self` is captured strongly: callers drop their last
+        // reference right after close() (the provider removes the
+        // camera from `usbCameras` first). With a weak capture the
+        // object could be gone before this block ran, and then
+        // neither CLOSE_SESSION nor transport.close() happened (a
+        // release on 21 Dec 2026 logged neither "session closed" nor
+        // "transport closed", and the next claim found the session
+        // still open). The block runs once and is then released, so
+        // it does not keep the object alive after the cleanup.
+        queue.async {
             self.driveLiveViewState()
             self.runCleanUpPhase()
+            self.closeLock.lock()
+            self.cleanupDone = true
+            let completions = self.closeCompletions
+            self.closeCompletions = []
+            self.closeLock.unlock()
+            for c in completions { DispatchQueue.main.async(execute: c) }
         }
     }
 

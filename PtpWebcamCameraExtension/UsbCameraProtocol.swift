@@ -44,12 +44,16 @@ protocol UsbCameraProtocol: AnyObject {
     /// (Canon: `AfCancel`). Default no-op for vendors that don't
     /// have a separate release.
     func cancelAutofocus()
-    func close()
+    /// Stop live view, send CLOSE_SESSION and close the USB interface.
+    /// `completion` runs on the main queue once that is done (at once if
+    /// it already was).
+    func close(completion: (() -> Void)?)
 }
 
 extension UsbCameraProtocol {
     func triggerAutofocus() { }
     func cancelAutofocus() { }
+    func close() { close(completion: nil) }
 }
 
 // MARK: - PtpPropParser
