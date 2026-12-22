@@ -5,10 +5,20 @@
 #
 # Usage: ./scripts/reinstall-extension.sh [--reset] [--restart] [version_number]
 #   --reset    Wipe the extensions database (forces re-approval in System Settings)
-#   --restart  Skip build; just kill the app and reopen it to force extension restart
+#   --restart  Skip build; restart the app and the agent, then report whether
+#              the extension is running and which build it is. The running
+#              extension itself can't be stopped from here (see below).
 #   version    Explicit build number (CFBundleVersion); default is one above the
-#              highest build already installed. The dotted marketing version
-#              (e.g. 2.0.2) comes from the Xcode project and is never changed.
+#              highest build already registered or installed. An explicit number
+#              must be higher than that: macOS only replaces the extension on a
+#              version change, and an older build must not go over a newer one.
+#              The dotted marketing version (e.g. 2.0.2) comes from the Xcode
+#              project and is never changed.
+#
+# The extension runs as _cmiodalassistants, so this script can't stop it.
+# Only a replacement (installing a higher build) or a reboot ends it. Whether
+# it runs, and which build, is read from its heartbeat and instance slots
+# (kDarwinExtensionHeartbeatSlot, kDarwinExtensionInstanceSlot) with notifyutil.
 #
 # The build goes to build/Debug and is then copied to /Applications, because
 # macOS only activates a system extension from an app in /Applications (unless
@@ -54,19 +64,64 @@ ext_build_numbers() {
     sed -nE "s|.*[[:space:]]$EXT_BUNDLE_ID \([^()/]+/([0-9]+)\).*|\1|p"
 }
 
-# One above the highest build number that is registered or in /Applications.
+# The highest build number that is registered or in /Applications (0 if none).
 # Terminated entries count too: they stay registered until the next reboot,
-# so their numbers must not be reused.
-next_build_number() {
+# so their numbers must not be reused. Reads `systemextensionsctl list` output
+# from SYSEXT_LIST if set (for testing), otherwise runs it.
+highest_build_number() {
     local highest
     highest=$(
         {
-            systemextensionsctl list 2>&1 | ext_build_numbers || true
+            if [[ -n "${SYSEXT_LIST:-}" ]]; then
+                printf '%s\n' "$SYSEXT_LIST" | ext_build_numbers || true
+            else
+                systemextensionsctl list 2>&1 | ext_build_numbers || true
+            fi
             /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" \
                 "$INSTALL_PATH/$EXT_PLIST_SUBPATH" 2>/dev/null || true
         } | sed -nE '/^[0-9]+$/p' | sort -n | tail -1
     )
-    echo $(( 10#${highest:-0} + 1 ))
+    echo $(( 10#${highest:-0} ))
+}
+
+next_build_number() {
+    echo $(( $(highest_build_number) + 1 ))
+}
+
+# Checks an explicit build number: digits only, and higher than every build
+# registered or installed. Prints the reason and returns 1 if not.
+check_explicit_version() {
+    local v="$1" highest
+    if [[ ! "$v" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: build number '$v' is not a number."
+        return 1
+    fi
+    highest=$(highest_build_number)
+    if (( 10#$v <= highest )); then
+        echo "ERROR: build $v is not higher than $highest, the highest build registered"
+        echo "       or installed. macOS would not replace the running extension, and an"
+        echo "       older build must not go over a newer one. Use $((highest + 1)) or"
+        echo "       leave the number out."
+        return 1
+    fi
+}
+
+# ── Extension state from its Darwin notify slots ──────────────────────
+
+# Prints "<heartbeat age in s> <build> <start epoch s>" from the extension's
+# heartbeat and instance slots; "none" for a part that isn't set. Builds
+# before the instance slot existed leave build and start at "none".
+ext_slot_state() {
+    local hb inst now age=none build=none start=none
+    hb=$(notifyutil -g org.ptpwebcam.darwin.extheartbeat 2>/dev/null | awk '{print $2}')
+    inst=$(notifyutil -g org.ptpwebcam.darwin.extinstance 2>/dev/null | awk '{print $2}')
+    now=$(date +%s)
+    if [[ "$hb" =~ ^[0-9]+$ ]] && (( hb > 0 )); then age=$(( now - hb )); fi
+    if [[ "$inst" =~ ^[0-9]+$ ]] && (( inst > 0 )); then
+        build=$(( inst & 0xFFFFFFFF ))
+        start=$(( inst >> 32 ))
+    fi
+    echo "$age $build $start"
 }
 
 # ── Install helper: back up the installed app, put the new build in place ─
@@ -93,63 +148,35 @@ install_built_app() {
     fi
 }
 
-# ── Shared helper: trigger CMIO enumeration + wait for process ────────
+# ── Shared helper: wait for the extension's heartbeat ─────────────────
 
+# Waits up to 20 s for a fresh heartbeat (at most 5 s old; it is written every
+# 2 s) from build $1. With $2 (epoch seconds), the process must also have
+# started at or after that time, i.e. be a new one. Prints the state seen.
 wait_for_ext_process() {
-    local expected_ver="$1"
-    # Start streaming extension logs BEFORE triggering launch, so we don't miss
-    # the "extension started" line that fires immediately on startup.
-    local log_file
-    log_file=$(mktemp /tmp/ptpwebcam-ext-log.XXXXXX)
-    /usr/bin/log stream \
-        --predicate 'subsystem == "org.ptpwebcam.PtpWebcamApp.CameraExtension"' \
-        --style compact > "$log_file" 2>&1 &
-    local log_pid=$!
-    sleep 0.5   # let log stream attach before we trigger launch
+    local expected_ver="$1" since="${2:-}"
+    local age build start i
 
-    # Also check if it already logged (quick restart may have fired before we attached).
-    if /usr/bin/log show --last 5s \
-            --predicate 'subsystem == "org.ptpwebcam.PtpWebcamApp.CameraExtension"' \
-            --style compact 2>/dev/null | grep -q "PtpWebcam extension started build=$expected_ver"; then
-        echo "    (already running — found in recent log history)"
-        kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null
-        /usr/bin/log show --last 5s \
-            --predicate 'subsystem == "org.ptpwebcam.PtpWebcamApp.CameraExtension"' \
-            --style compact 2>/dev/null | grep "PtpWebcam extension" | head -6
-        rm -f "$log_file"
-        return 0
+    # Asking for the camera list makes macOS start an idle extension.
+    if command -v ffmpeg >/dev/null 2>&1; then
+        ffmpeg -hide_banner -f avfoundation -list_devices true -i "" >/dev/null 2>&1 || true
     fi
 
-    # Trigger CMIO device enumeration — this makes macOS launch the extension.
-    echo "    Triggering CMIO device scan (starts extension process)..."
-    ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>/dev/null | \
-        grep -E "ptpwebcam|PTP|Webcam|NIKON|Canon|Sony" || true
-
-    echo -n "    Waiting for 'extension started build=$expected_ver' in log"
-    local found=false
+    echo -n "    Waiting for a heartbeat from build $expected_ver"
     for i in $(seq 1 20); do
-        if grep -q "PtpWebcam extension started build=$expected_ver" "$log_file" 2>/dev/null; then
-            found=true
-            break
+        read -r age build start < <(ext_slot_state)
+        if [[ "$age" != none ]] && (( age <= 5 )) && [[ "$build" == "$expected_ver" ]] \
+           && { [[ -z "$since" ]] || { [[ "$start" != none ]] && (( start >= since )); }; }; then
+            echo ""
+            echo "    Extension running: build $build, started $(date -r "$start" +%H:%M:%S), heartbeat ${age} s old."
+            return 0
         fi
         echo -n "."
         sleep 1
     done
     echo ""
-
-    kill "$log_pid" 2>/dev/null
-    wait "$log_pid" 2>/dev/null
-
-    if $found; then
-        grep "PtpWebcam extension\|IOKit:\|Added device" "$log_file" | head -8
-        rm -f "$log_file"
-        return 0
-    else
-        echo "    No startup log seen for build=$expected_ver.  Raw output:"
-        grep "PtpWebcam" "$log_file" | head -10
-        rm -f "$log_file"
-        return 1
-    fi
+    echo "    Last seen: heartbeat age ${age} s, build ${build}, start ${start}."
+    return 1
 }
 
 show_ext_logs() {
@@ -168,37 +195,46 @@ show_ext_logs() {
 # ── --restart path: skip build, just restart app + extension ─────────
 
 if $RESTART_ONLY; then
-    echo "=== PTP Webcam Extension Restart (no build) ==="
+    echo "=== PTP Webcam Restart (no build) ==="
     # Read version from the app bundle (not systemextensionsctl, which may lag after a reset).
     CURRENT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" \
-        "$INSTALL_PATH/Contents/Library/SystemExtensions/$EXT_PRODUCT_NAME.systemextension/Contents/Info.plist" \
-        2>/dev/null || echo "?")
-    echo "    App bundle version: $CURRENT_VER"
+        "$INSTALL_PATH/$EXT_PLIST_SUBPATH" 2>/dev/null || echo "?")
+    echo "    Installed extension build: $CURRENT_VER"
 
-    echo "[1/2] Stopping PTP Webcam and extension..."
+    echo "[1/2] Quitting PTP Webcam and stopping the agent (launchd starts it again)..."
     killall "PTP Webcam" 2>/dev/null || true
-    # Also kill the extension process if it's running — CMIO will restart it
-    pkill -f "$EXT_BIN" 2>/dev/null || true
+    pkill -x PtpWebcamAgent 2>/dev/null || true
+    echo "    The extension is not restarted: it runs as _cmiodalassistants and"
+    echo "    can't be stopped from here. Only installing a higher build or a"
+    echo "    reboot replaces it."
     sleep 1
 
-    echo "[2/2] Reopening app (triggers extension re-launch)..."
+    echo "[2/2] Reopening the app..."
     open "$INSTALL_PATH"
     sleep 1
 
     if wait_for_ext_process "$CURRENT_VER"; then
-        EXT_PID=$(pgrep -f "$EXT_BIN" 2>/dev/null | head -1 || echo "?")
-        echo "✅ Extension v$CURRENT_VER started and logged (PID ${EXT_PID:-?})."
-    else
-        echo "❌ Extension did not log startup — likely crashed or not launched."
-        show_ext_logs
+        echo "✅ Extension build $CURRENT_VER is running."
+        exit 0
     fi
-    exit 0
+    read -r AGE BUILD START < <(ext_slot_state)
+    if [[ "$AGE" != none ]] && (( AGE <= 5 )); then
+        echo "⚠️  An extension is running, but it reports build $BUILD, not the installed $CURRENT_VER."
+    else
+        echo "❌ The extension is not running (no fresh heartbeat)."
+        echo "   If systemextensionsctl shows it 'activated enabled', install again with the"
+        echo "   next build number (run this script without --restart), or reboot."
+    fi
+    show_ext_logs
+    exit 1
 fi
 
 # ── Normal path: auto-increment version ───────────────────────────────
 
 if [[ -z "$VERSION" ]]; then
     VERSION=$(next_build_number)
+else
+    check_explicit_version "$VERSION" || exit 1
 fi
 
 echo "=== PTP Webcam Extension Reinstall ==="
@@ -230,7 +266,8 @@ killall PtpCameraAgent  2>/dev/null || true
 # Remove the legacy bundle so /Applications doesn't accumulate two copies
 # of the same app under the old + new name. Safe because we just killed it.
 rm -rf "/Applications/PtpWebcamApp.app" 2>/dev/null || true
-pkill -f "$EXT_BIN" 2>/dev/null || true
+# The running extension is not stopped here (it can't be, see the top of
+# this file): sysextd replaces it when the new app is opened.
 sleep 0.3
 
 # ── 3. Build ──────────────────────────────────────────────────────────
@@ -276,6 +313,7 @@ echo "    Binary reports: $INIT_VER"
 # ── 4. Install + open app — triggers OSSystemExtensionRequest upgrade ──
 echo "[4/5] Installing to $INSTALL_PATH and opening it (triggers extension upgrade + agent restart)..."
 install_built_app || { echo "ERROR: Could not install to $INSTALL_PATH."; exit 1; }
+OPENED_AT=$(date +%s)
 open "$INSTALL_PATH"
 
 # Wait for the extension to appear activated at the expected version
@@ -299,7 +337,8 @@ echo "[5/5] Verifying extension started (watching logs)..."
 EXT_RUNNING=false
 
 if $EXT_ACTIVATED; then
-    if wait_for_ext_process "$VERSION"; then
+    # The new process must have started after the app was opened.
+    if wait_for_ext_process "$VERSION" "$OPENED_AT"; then
         EXT_RUNNING=true
     fi
 fi
@@ -311,8 +350,7 @@ systemextensionsctl list 2>&1 | grep "$EXT_BUNDLE_ID" | grep -v terminated || tr
 echo ""
 
 if $EXT_RUNNING; then
-    EXT_PID=$(pgrep -f "$EXT_BIN" 2>/dev/null | head -1 || echo "?")
-    echo "✅ Extension v$VERSION started and logged (PID ${EXT_PID:-?})."
+    echo "✅ Extension build $VERSION is running."
 elif ! $EXT_ACTIVATED; then
     STATUS=$(systemextensionsctl list 2>&1 | grep "$EXT_BUNDLE_ID" | grep -v terminated || true)
     STILL_TERMINATED=$(systemextensionsctl list 2>&1 | grep "$EXT_BUNDLE_ID" | grep -c "terminated waiting to uninstall" || true)
@@ -327,8 +365,12 @@ elif ! $EXT_ACTIVATED; then
         echo "⚠️  systemextensionsctl did not show v$VERSION activated after 25s."
     fi
 else
-    echo "❌ Extension v$VERSION is activated but process did not start."
-    echo "   This usually means the extension crashed at init (sandbox violation, bad entitlements, etc.)."
+    echo "❌ Extension build $VERSION is activated but its process did not start."
+    echo "   Known causes: launchd refused to start it while the old one was still"
+    echo "   shutting down (seen at the 261 install, 21 Dec 2026), or it crashed at"
+    echo "   init. The app retries this itself; if it stays down, the known way out"
+    echo "   is to install again with the next build number (run this script again"
+    echo "   without a number), or to reboot."
     show_ext_logs
 fi
 
