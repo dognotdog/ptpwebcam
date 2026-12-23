@@ -431,7 +431,8 @@ private struct HoverOutline: ViewModifier {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.primary.opacity(isHovering ? 0.3 : 0), lineWidth: 1))
             .onHover { isHovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: isHovering)
+            // Appears at once, so that it doesn't feel sluggish, and fades out.
+            .animation(isHovering ? nil : .easeOut(duration: 0.12), value: isHovering)
     }
 }
 
