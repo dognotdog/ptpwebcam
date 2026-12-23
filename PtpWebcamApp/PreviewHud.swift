@@ -69,7 +69,7 @@ enum VerticalEdge {
 /// animation start so chips cascade rather than landing in
 /// lockstep. Opacity fades alongside the offset so a chip caught
 /// mid-cascade doesn't visibly clip against the preview frame.
-private struct ChipSlideIn: ViewModifier {
+struct ChipSlideIn: ViewModifier {
     let visible: Bool
     let index: Int
     let edge: VerticalEdge
@@ -119,6 +119,8 @@ private struct WidthReader: View {
 
 struct PreviewHud: View {
     let camera: ExtCamera?
+    /// Set instead of `camera` when the preview shows a UVC camera.
+    var uvcCamera: UvcCamera? = nil
     let layout: HudLayout
     let visible: Bool
     /// Active-state of the host window. SwiftUI populates this
@@ -281,15 +283,15 @@ struct PreviewHud: View {
     /// chip travels just past the edge of the preview pane on hide
     /// — long enough to read as "from off-screen" without the
     /// animation feeling sluggish.
-    private static let chipSlideDistance: CGFloat = 24
+    static let chipSlideDistance: CGFloat = 24
     /// Cascade between successive chips in a row — small enough that
     /// the whole row resolves in under ~200 ms even with the full
     /// six-chip layout, but large enough to read as a sequence
     /// rather than a single block.
-    private static let chipSlideStagger: TimeInterval = 0.035
+    static let chipSlideStagger: TimeInterval = 0.035
     /// Per-chip slide duration. Spring kept critically damped so
     /// the chips don't overshoot the resting position.
-    private static let chipSlideDuration: TimeInterval = 0.28
+    static let chipSlideDuration: TimeInterval = 0.28
 
     /// One row of chips for the given roles. The chips that get
     /// rendered: one per semantic role that the camera supports,
@@ -369,7 +371,16 @@ struct PreviewHud: View {
     private func chipGroup(for roles: [SemanticCameraProperty],
                            edge: VerticalEdge,
                            widthBinding: Binding<CGFloat>? = nil) -> some View {
-        if let cam = camera {
+        if let uvcCamera {
+            UvcChipRow(camera: uvcCamera, edge: edge, visible: visible, expandedPropId: $expandedPropId)
+                .background(
+                    Group {
+                        if let widthBinding {
+                            WidthReader(width: widthBinding)
+                        }
+                    }
+                )
+        } else if let cam = camera {
             let plan = chipPlan(for: roles, camera: cam)
             if !plan.isEmpty {
                 // Top-align the row's children so when one chip
@@ -437,9 +448,9 @@ struct PreviewHud: View {
                 // to the user as a number.
                 if cam.isColorTemperatureProperty(propId) {
                     ColorTemperatureChip(label: item.label,
-                                         camera: cam,
                                          propId: propId,
                                          prop: prop,
+                                         onSelect: { cam.postSet(propertyId: propId, value: UInt32($0)) },
                                          expandedPropId: $expandedPropId)
                 } else if let style = cam.tuneStyle(forPropertyId: propId) {
                     TuneChip(label: item.label,
@@ -450,9 +461,10 @@ struct PreviewHud: View {
                              expandedPropId: $expandedPropId)
                 } else {
                     ChipPill(label: item.label,
-                             camera: cam,
                              propId: propId,
                              prop: prop,
+                             format: { formatExtPropRaw($0, propId: propId, vendor: cam.vendor) },
+                             onSelect: { cam.postSet(propertyId: propId, value: $0.uint32Value) },
                              expandedPropId: $expandedPropId)
                 }
             }
@@ -537,7 +549,7 @@ struct PreviewHud: View {
 
 // MARK: - ChipPill
 
-private struct ChipPill: View {
+struct ChipPill: View {
     /// Short label drawn in the static left-hand region of the
     /// chip (e.g. "ISO", "WB", "Tune"). For the semantic chips
     /// this comes from `SemanticCameraProperty.displayName`; for
@@ -545,9 +557,10 @@ private struct ChipPill: View {
     /// side `whiteBalanceTuneLabel(for:)`. Stored as a string so
     /// `ChipPill` doesn't have to know about either source.
     let label: String
-    let camera: ExtCamera
     let propId: UInt32
     let prop: ExtCameraProperty
+    let format: (NSNumber) -> String
+    let onSelect: (NSNumber) -> Void
     /// The PreviewHud-wide "which chip is open" state. Each pill
     /// matches against its own `propId`; tapping to expand sets it,
     /// tapping again or hovering out clears it.
@@ -715,6 +728,8 @@ private struct ChipPill: View {
         /// width). Collapsed = just the current value; expanded =
         /// current + immediate neighbours.
         let viewportWidth: CGFloat
+        /// Left edge of the visible window on the strip.
+        let viewportStart: CGFloat
     }
 
     /// Spacing between adjacent wheel slots. Small because each
@@ -752,13 +767,15 @@ private struct ChipPill: View {
             }
         }
         .frame(width: metrics.viewportWidth, height: chipHeight)
-        // Offset the whole strip so the current value's centre
-        // lands at the viewport's centre. When `currentIdx`
+        // Offset the whole strip so the visible slots fill the
+        // viewport. At either end of the list there is only one
+        // neighbour, so the current value sits off-centre there
+        // instead of the neighbour being cut off. When `currentIdx`
         // changes the offset changes; SwiftUI's implicit animation
         // (driven by the `.animation` modifier below) interpolates
         // the offset value smoothly, producing the wheel-rotation
         // slide.
-        .offset(x: metrics.viewportWidth / 2 - metrics.centers[currentIdx])
+        .offset(x: -metrics.viewportStart)
         .clipped()
         // Driver: when the current index moves, every slot's
         // opacity, the strip's offset, and the chip's intrinsic
@@ -784,7 +801,7 @@ private struct ChipPill: View {
         let value = allValues[idx]
         let dx = idx - currentIdx
         let absDx = abs(dx)
-        let valueStr = formatExtPropRaw(value, propId: propId, vendor: camera.vendor)
+        let valueStr = format(value)
         // Opacity falls off with distance from centre. When the chip
         // is collapsed only the centre slot is visible (everything
         // else is opacity 0); when expanded the immediate
@@ -804,7 +821,7 @@ private struct ChipPill: View {
                 guard interactive else { return }
                 expandedPropId = isExpanded ? nil : propId
             } else {
-                camera.postSet(propertyId: propId, value: value.uint32Value)
+                onSelect(value)
             }
         } label: {
             Text(valueStr)
@@ -818,8 +835,8 @@ private struct ChipPill: View {
         // Absolute positioning within the ZStack — each slot
         // claims its own slice of the strip's x axis based on the
         // cumulative metrics. The parent's `.offset(...)` then
-        // shifts the whole strip so the current slot sits at the
-        // viewport centre.
+        // shifts the whole strip so the visible slots fill the
+        // viewport.
         .position(x: metrics.centers[idx], y: chipHeight / 2)
         // Hit-test only the slots the user can actually see.
         .allowsHitTesting(absDx <= (isExpanded ? 1 : 0))
@@ -841,7 +858,7 @@ private struct ChipPill: View {
         let spacing = Self.wheelSlotSpacing
         // Natural width per value.
         let widths: [CGFloat] = values.map { v in
-            let str = formatExtPropRaw(v, propId: propId, vendor: camera.vendor)
+            let str = format(v)
             let w = (str as NSString).size(withAttributes: [.font: font]).width
             return max(20, ceil(w) + slotPadding)
         }
@@ -869,7 +886,10 @@ private struct ChipPill: View {
             }
             return w
         }()
-        return WheelMetrics(widths: widths, centers: centers, viewportWidth: viewportWidth)
+        let first = isExpanded ? max(currentIdx - 1, 0) : currentIdx
+        let viewportStart = centers[first] - widths[first] / 2
+        return WheelMetrics(widths: widths, centers: centers,
+                            viewportWidth: viewportWidth, viewportStart: viewportStart)
     }
 
 }
@@ -1343,11 +1363,11 @@ private func lerpRGB(_ a: (Double, Double, Double),
 /// updates the camera's WB Kelvin to the matched point's
 /// temperature. Same chip lifecycle (expand on outer tap,
 /// collapse on hover-out) as the tune chips.
-private struct ColorTemperatureChip: View {
+struct ColorTemperatureChip: View {
     let label: String
-    let camera: ExtCamera
     let propId: UInt32
     let prop: ExtCameraProperty
+    let onSelect: (Int) -> Void
     @Binding var expandedPropId: UInt32?
 
     @State private var pendingCollapse: DispatchWorkItem?
@@ -1368,10 +1388,9 @@ private struct ColorTemperatureChip: View {
                 let step = max(1, prop.rangeStep?.intValue ?? 100)
                 PlanckianLocusView(
                     rangeMin: rMin, rangeMax: rMax, step: step,
-                    currentKelvin: prop.value.intValue
-                ) { newKelvin in
-                    camera.postSet(propertyId: propId, value: UInt32(newKelvin))
-                }
+                    currentKelvin: prop.value.intValue,
+                    onSelect: onSelect
+                )
             } else {
                 HStack(spacing: 3) {
                     Text(label)

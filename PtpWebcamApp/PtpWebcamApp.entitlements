@@ -14,6 +14,9 @@
 	</array>
 	<key>com.apple.security.device.camera</key>
 	<true/>
+	<!-- For the UVC camera controls on the preview (see UvcControlInterface.m). -->
+	<key>com.apple.security.device.usb</key>
+	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
 	<!-- No `automation.apple-events` here anymore. We don't send

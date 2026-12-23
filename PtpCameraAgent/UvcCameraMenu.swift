@@ -1,4 +1,5 @@
 import Cocoa
+import Combine
 
 /// The status-menu entry of one UVC camera: its name, with a submenu of its controls.
 ///
@@ -8,13 +9,11 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
     let camera: UvcCamera
     let item: NSMenuItem
 
-    /// Numeric controls with at most this many values are a list; others get a slider.
-    private static let maxListedValues = 16
-
     private let controls: [UvcControl]
     private var controlItems: [UvcControl: NSMenuItem] = [:]
     private var sliders: [UvcControl: NSSlider] = [:]
     private var pendingSliderCommits: [UvcControl: Timer] = [:]
+    private var statesSubscription: AnyCancellable?
 
     init(camera: UvcCamera, title: String) {
         self.camera = camera
@@ -37,7 +36,9 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
         }
         item.submenu = menu
         updateItems()
-        camera.onUpdate = { [weak self] in self?.updateItems() }
+        // `$states` fires before the property changes, so take the next turn of the main queue.
+        statesSubscription = camera.$states.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateItems() }
     }
 
     // MARK: NSMenuDelegate
@@ -52,9 +53,9 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
         guard let state = camera.states[control], state.isWritable else { return nil }
         let menu = NSMenu()
 
-        if let values = listedValues(of: control, state) {
+        if let values = camera.listedValues(of: control) {
             for value in values {
-                let valueItem = NSMenuItem(title: Self.format(value, control, camera),
+                let valueItem = NSMenuItem(title: camera.format(value, for: control),
                                            action: #selector(valueChosen(_:)), keyEquivalent: "")
                 valueItem.target = self
                 valueItem.tag = tag
@@ -78,21 +79,6 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
         return menu.items.isEmpty ? nil : menu
     }
 
-    /// The values to offer as a list, or nil if the control should be a slider.
-    private func listedValues(of control: UvcControl, _ state: UvcControlState) -> [Int]? {
-        let labels = control.spec.labels
-        if !labels.isEmpty {
-            return labels.keys.sorted().filter { value in
-                // For the exposure mode, GET_RES is a bitmap of the supported modes.
-                if control == .exposureMode { return state.resolution.map { $0 & value != 0 } ?? true }
-                return state.range?.contains(value) ?? true
-            }
-        }
-        guard let range = state.range,
-              (range.upperBound - range.lowerBound) / state.step < Self.maxListedValues else { return nil }
-        return Array(stride(from: range.lowerBound, through: range.upperBound, by: state.step))
-    }
-
     // MARK: Updating
 
     private func updateItems() {
@@ -100,9 +86,9 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
             guard let item = controlItems[control], let state = camera.states[control] else { continue }
             // Leave a slider alone while its new value is still to be sent.
             if pendingSliderCommits[control] == nil {
-                item.title = Self.title(control, state.value, camera)
-                if let slider = sliders[control], let range = state.range {
-                    slider.doubleValue = Self.sliderPosition(of: state.value, in: range, control)
+                item.title = title(control, state.value)
+                if let slider = sliders[control], let position = camera.sliderPosition(of: state.value, for: control) {
+                    slider.doubleValue = position
                 }
             }
             item.isEnabled = camera.isAdjustable(control) && item.submenu != nil
@@ -114,28 +100,8 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
         }
     }
 
-    private static func title(_ control: UvcControl, _ value: Int, _ camera: UvcCamera) -> String {
-        "\(control.spec.name): \(format(value, control, camera))"
-    }
-
-    static func format(_ value: Int, _ control: UvcControl, _ camera: UvcCamera) -> String {
-        switch control {
-        case .exposureMode where value == 8 && camera.states[.aperture] == nil:
-            // Webcams without an adjustable aperture report plain auto exposure this way.
-            return "Auto"
-        case .exposureTime:
-            // In units of 100 µs.
-            guard value > 0 else { return "\(value)" }
-            return value < 2500
-                ? "1/\(Int((10000 / Double(value)).rounded())) s"
-                : String(format: "%.2f s", Double(value) / 10000)
-        case .whiteBalanceTemperature:
-            return "\(value) K"
-        case .gamma:
-            return String(format: "%.2f", Double(value) / 100)
-        default:
-            return control.spec.labels[value] ?? "\(value)"
-        }
+    private func title(_ control: UvcControl, _ value: Int) -> String {
+        "\(control.spec.name): \(camera.format(value, for: control))"
     }
 
     // MARK: Actions
@@ -157,9 +123,8 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
 
     @objc private func sliderMoved(_ sender: NSSlider) {
         let control = controls[sender.tag]
-        guard let state = camera.states[control], let range = state.range else { return }
-        let value = Self.value(at: sender.doubleValue, in: range, step: state.step, control)
-        controlItems[control]?.title = Self.title(control, value, camera)
+        guard let value = camera.value(atSliderPosition: sender.doubleValue, for: control) else { return }
+        controlItems[control]?.title = title(control, value)
 
         // Send the value once the slider rests. `.common` lets the timer fire while the menu is open.
         pendingSliderCommits[control]?.invalidate()
@@ -169,25 +134,5 @@ final class UvcCameraMenu: NSObject, NSMenuDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         pendingSliderCommits[control] = timer
-    }
-
-    // MARK: Slider scale
-
-    /// Exposure times span several orders of magnitude, so their slider is logarithmic.
-    private static func isLogarithmic(_ control: UvcControl, _ range: ClosedRange<Int>) -> Bool {
-        control == .exposureTime && range.lowerBound > 0
-    }
-
-    static func sliderPosition(of value: Int, in range: ClosedRange<Int>, _ control: UvcControl) -> Double {
-        let value = Double(min(max(value, range.lowerBound), range.upperBound))
-        let low = Double(range.lowerBound), high = Double(range.upperBound)
-        return isLogarithmic(control, range) ? log(value / low) / log(high / low) : (value - low) / (high - low)
-    }
-
-    static func value(at position: Double, in range: ClosedRange<Int>, step: Int, _ control: UvcControl) -> Int {
-        let low = Double(range.lowerBound), high = Double(range.upperBound)
-        let exact = isLogarithmic(control, range) ? low * pow(high / low, position) : low + position * (high - low)
-        let steps = Int(((exact - low) / Double(step)).rounded())
-        return min(range.lowerBound + steps * step, range.upperBound)
     }
 }

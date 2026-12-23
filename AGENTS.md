@@ -108,7 +108,7 @@ swift -e 'import AVFoundation; let d = AVCaptureDevice.DiscoverySession(deviceTy
 | `PtpWebcamApp/AppDelegate.swift` | Submits `OSSystemExtensionRequest`, registers launch agent via `SMAppService` |
 | `PtpWebcamApp/org.ptpwebcam.PtpCameraAgent.plist` | Launchd plist for the agent (KeepAlive, MachServices) |
 | `PtpCameraAgent/AppDelegate.swift` | ICDeviceBrowser, Darwin notify state publishing |
-| `PtpCameraAgent/UvcCamera.swift`, `UvcCameraMenu.swift`, `UvcControlInterface.m` | Controls for UVC cameras, sent by the agent itself. macOS provides their video, so the extension isn't involved. |
+| `PtpCameraAgent/UvcCamera.swift`, `UvcCameraMenu.swift`, `UvcControlInterface.m` | Controls for UVC cameras, sent by the agent itself. macOS provides their video, so the extension isn't involved. The host app uses the same `UvcCamera.swift` for the controls on its preview (`PtpWebcamApp/UvcHud.swift`). |
 | `PtpCameraAgent/DarwinNotify.swift` | `@_silgen_name` wrappers for `notify.h` C functions |
 | `PtpCameraAgent/PtpCameraAgentProtocol.swift` | Shared constants (notification names, state slot config) |
 | `PtpWebcamCameraExtension/PtpWebcamCameraExtensionProvider.swift` | CMIOExtension provider, device/stream sources, Darwin notify reader |

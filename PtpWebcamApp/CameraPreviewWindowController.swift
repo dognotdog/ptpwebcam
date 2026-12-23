@@ -108,10 +108,10 @@ struct UvcCaptureId: Hashable {
 
     /// The camera with this ID. If it isn't there, the only connected camera of
     /// the same model, which is what a camera moved to another port looks like.
-    func device(in devices: [AVCaptureDevice]) -> AVCaptureDevice? {
-        if let exact = devices.first(where: { UvcCaptureId(device: $0) == self }) { return exact }
-        let sameModel = devices.filter {
-            UvcCaptureId(device: $0).map { UInt32(truncatingIfNeeded: $0.value) } == UInt32(truncatingIfNeeded: value)
+    func camera<Camera>(in cameras: [Camera], id: (Camera) -> UInt64?) -> Camera? {
+        if let exact = cameras.first(where: { id($0) == value }) { return exact }
+        let sameModel = cameras.filter {
+            id($0).map { UInt32(truncatingIfNeeded: $0) } == UInt32(truncatingIfNeeded: value)
         }
         return sameModel.count == 1 ? sameModel[0] : nil
     }
@@ -133,8 +133,10 @@ final class PreviewHudViewModel: ObservableObject {
     let cameraName: String
     /// UVC cameras aren't in `CameraPropertyStore`; whether one is there comes
     /// from AVFoundation, through `isUvcConnected`.
-    let isUvc: Bool
+    let uvcId: UvcCaptureId?
     @Published var isUvcConnected = true
+    /// The UVC camera's controls, for the chips.
+    @Published private(set) var uvcCamera: UvcCamera?
     @Published var visible: Bool
     /// Republishes the `CameraPropertyStore.shared.cameras` change
     /// stream so SwiftUI re-renders the chips whenever the agent
@@ -144,17 +146,43 @@ final class PreviewHudViewModel: ObservableObject {
     @Published var camerasSnapshot: [String: ExtCamera] = [:]
 
     private var subscription: AnyCancellable?
+    private let uvcMonitor = UvcCameraMonitor()
+    private var uvcRefreshTimer: Timer?
 
-    init(cameraName: String, isUvc: Bool, initiallyVisible: Bool) {
+    init(cameraName: String, uvcId: UvcCaptureId?, initiallyVisible: Bool) {
         self.cameraName = cameraName
-        self.isUvc = isUvc
+        self.uvcId = uvcId
         self.visible = initiallyVisible
+        if let uvcId {
+            watchUvcControls(of: uvcId)
+            return
+        }
         subscription = CameraPropertyStore.shared.$cameras
             .receive(on: DispatchQueue.main)
             .assign(to: \.camerasSnapshot, on: self)
     }
 
     func toggle() { visible.toggle() }
+
+    private func watchUvcControls(of id: UvcCaptureId) {
+        uvcMonitor.onChange = { [weak self] in
+            guard let self else { return }
+            self.uvcCamera = id.camera(in: self.uvcMonitor.cameras) { $0.captureId }
+        }
+        uvcMonitor.start()
+        // UVC cameras don't report changes made by their auto modes or by the agent's menu.
+        uvcRefreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.visible else { return }
+            self.uvcCamera?.refresh()
+        }
+    }
+
+    /// Stops watching the UVC camera. Call when the window closes.
+    func stop() {
+        uvcRefreshTimer?.invalidate()
+        uvcMonitor.stop()
+        uvcCamera = nil
+    }
 }
 
 /// SwiftUI wrapper that resolves the camera + renders `PreviewHud`.
@@ -172,9 +200,9 @@ private struct PreviewHudContainer: View {
         // `camerasSnapshot` publisher rebuilds the body on
         // every store update, so the connected/disconnected
         // flip animates smoothly with the publish.
-        let camera = viewModel.isUvc
+        let camera = viewModel.uvcId != nil
             ? nil : CameraPropertyStore.shared.camera(matchingName: viewModel.cameraName)
-        let isConnected = viewModel.isUvc ? viewModel.isUvcConnected : camera != nil
+        let isConnected = viewModel.uvcId != nil ? viewModel.isUvcConnected : camera != nil
         ZStack {
             // HUD stays in the tree even while disconnected so its
             // chip state survives the round trip — `PreviewHud`
@@ -183,6 +211,7 @@ private struct PreviewHudContainer: View {
             // keeps Z-order consistent across the transitions.
             PreviewHud(
                 camera: camera,
+                uvcCamera: viewModel.uvcCamera,
                 layout: .default,
                 visible: viewModel.visible,
                 cameraName: viewModel.cameraName)
@@ -430,7 +459,7 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
         // on first open (per the design discussion) so users
         // discover the feature immediately rather than having to
         // find it.
-        let hudVM = PreviewHudViewModel(cameraName: cameraName, isUvc: uvcId != nil, initiallyVisible: true)
+        let hudVM = PreviewHudViewModel(cameraName: cameraName, uvcId: uvcId, initiallyVisible: true)
         self.hudViewModel = hudVM
         let hudHost = NSHostingView(rootView: PreviewHudContainer(viewModel: hudVM))
         hudHost.autoresizingMask = [.width, .height]
@@ -594,7 +623,7 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
             position: .unspecified).devices
         log("CameraPreview: \(devices.count) device(s): \(devices.map(\.localizedName).joined(separator: ", "))")
 
-        if let uvcId { return uvcId.device(in: devices) }
+        if let uvcId { return uvcId.camera(in: devices) { UvcCaptureId(device: $0)?.value } }
         return devices.first(where: { $0.localizedName == cameraName })
             ?? devices.first(where: {
                 $0.localizedName.contains(cameraName) || cameraName.contains($0.localizedName)
@@ -711,6 +740,7 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
         captureSession.stopRunning()
         deviceObservers.forEach(NotificationCenter.default.removeObserver)
         deviceObservers = []
+        hudViewModel?.stop()
         onClose?()
     }
 }

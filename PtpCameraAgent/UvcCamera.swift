@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import IOKit
 import os.log
@@ -130,15 +131,14 @@ struct UvcControlState {
 
 /// One UVC camera's controls. Requests run on a private queue; everything else is main-thread only.
 /// Video isn't involved: macOS itself presents the camera to apps.
-final class UvcCamera {
+final class UvcCamera: ObservableObject {
     let name: String
     let locationId: UInt32
     /// Location, vendor and product ID in one number: the value of the hex string
     /// that macOS uses as the `AVCaptureDevice.uniqueID` of a UVC camera.
     let captureId: UInt64
-    private(set) var states: [UvcControl: UvcControlState] = [:]
-    /// Called on the main queue after the values were read again.
-    var onUpdate: (() -> Void)?
+    /// Published after every read, also when nothing changed.
+    @Published private(set) var states: [UvcControl: UvcControlState] = [:]
 
     private let interface: UvcControlInterface
     private let queue: DispatchQueue
@@ -171,7 +171,6 @@ final class UvcCamera {
             }
             DispatchQueue.main.async {
                 self.states = updated
-                self.onUpdate?()
             }
         }
     }
@@ -205,6 +204,71 @@ final class UvcCamera {
         case .contrast:                return states[.contrastAuto]?.value != 1
         default:                       return true
         }
+    }
+
+    // MARK: Presenting values
+
+    /// Numeric controls with at most this many values are offered as a list; others as a slider.
+    private static let maxListedValues = 16
+
+    /// The values to offer as a list, or nil if the control should be a slider.
+    func listedValues(of control: UvcControl) -> [Int]? {
+        guard let state = states[control] else { return nil }
+        let labels = control.spec.labels
+        if !labels.isEmpty {
+            return labels.keys.sorted().filter { value in
+                // For the exposure mode, GET_RES is a bitmap of the supported modes.
+                if control == .exposureMode { return state.resolution.map { $0 & value != 0 } ?? true }
+                return state.range?.contains(value) ?? true
+            }
+        }
+        guard let range = state.range,
+              (range.upperBound - range.lowerBound) / state.step < Self.maxListedValues else { return nil }
+        return Array(stride(from: range.lowerBound, through: range.upperBound, by: state.step))
+    }
+
+    func format(_ value: Int, for control: UvcControl) -> String {
+        switch control {
+        case .exposureMode where value == 8 && states[.aperture] == nil:
+            // Webcams without an adjustable aperture report plain auto exposure this way.
+            return "Auto"
+        case .exposureTime:
+            // In units of 100 µs.
+            guard value > 0 else { return "\(value)" }
+            return value < 2500
+                ? "1/\(Int((10000 / Double(value)).rounded())) s"
+                : String(format: "%.2f s", Double(value) / 10000)
+        case .whiteBalanceTemperature:
+            return "\(value) K"
+        case .gamma:
+            return String(format: "%.2f", Double(value) / 100)
+        default:
+            return control.spec.labels[value] ?? "\(value)"
+        }
+    }
+
+    /// Exposure times span several orders of magnitude, so their slider is logarithmic.
+    private static func isLogarithmic(_ control: UvcControl, _ range: ClosedRange<Int>) -> Bool {
+        control == .exposureTime && range.lowerBound > 0
+    }
+
+    /// Where `value` is on a slider that goes from 0 to 1. Nil without a range.
+    func sliderPosition(of value: Int, for control: UvcControl) -> Double? {
+        guard let range = states[control]?.range else { return nil }
+        let value = Double(min(max(value, range.lowerBound), range.upperBound))
+        let low = Double(range.lowerBound), high = Double(range.upperBound)
+        return Self.isLogarithmic(control, range)
+            ? log(value / low) / log(high / low) : (value - low) / (high - low)
+    }
+
+    /// The nearest value the camera supports at a slider position from 0 to 1.
+    func value(atSliderPosition position: Double, for control: UvcControl) -> Int? {
+        guard let state = states[control], let range = state.range else { return nil }
+        let low = Double(range.lowerBound), high = Double(range.upperBound)
+        let exact = Self.isLogarithmic(control, range)
+            ? low * pow(high / low, position) : low + position * (high - low)
+        let steps = Int(((exact - low) / Double(state.step)).rounded())
+        return min(range.lowerBound + steps * state.step, range.upperBound)
     }
 
     // MARK: Reading
@@ -260,7 +324,7 @@ final class UvcCamera {
     }
 }
 
-/// Finds UVC cameras as they come and go.
+/// Finds UVC cameras as they come and go. Used on the main thread only.
 final class UvcCameraMonitor {
     /// Connected cameras that have at least one readable control. Main thread only.
     private(set) var cameras: [UvcCamera] = []
@@ -289,6 +353,17 @@ final class UvcCameraMonitor {
         observe(kIOTerminatedNotification, context) { context, iterator in
             Unmanaged<UvcCameraMonitor>.fromOpaque(context!).takeUnretainedValue().removed(iterator)
         }
+    }
+
+    /// Must be called before the monitor goes away, since the notifications refer to it.
+    func stop() {
+        if let port { IONotificationPortDestroy(port) }
+        port = nil
+        iterators.forEach { IOObjectRelease($0) }
+        iterators = []
+        presentEntries = []
+        camerasByEntry = [:]
+        cameras = []
     }
 
     private func observe(_ type: String, _ context: UnsafeMutableRawPointer,
