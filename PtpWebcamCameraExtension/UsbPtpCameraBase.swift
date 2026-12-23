@@ -1063,6 +1063,7 @@ class UsbPtpCameraBase: UsbCameraProtocol {
         }
 
         for (index, op) in ops.enumerated() {
+            if Self.isSuperseded(index, in: ops, isButton: { discoveredProperties[$0]?.isButton == true }) { continue }
             // Re-check between ops: the camera may have been disconnected
             // mid-batch (close() flips sessionOpen → false). Save the
             // remaining work for the next drain.
@@ -1082,6 +1083,17 @@ class UsbPtpCameraBase: UsbCameraProtocol {
             case .autofocusCancel:
                 performAutofocusCancel()
             }
+        }
+    }
+
+    /// True if a later op sets the same property. Then only the newest value
+    /// goes to the camera, so quick clicks don't queue up while it is busy.
+    /// Buttons are presses, not values: each one counts.
+    static func isSuperseded(_ index: Int, in ops: [PendingOp], isButton: (UInt32) -> Bool) -> Bool {
+        guard case .setProperty(let set) = ops[index], !isButton(set.propId) else { return false }
+        return ops[(index + 1)...].contains {
+            if case .setProperty(let later) = $0 { return later.propId == set.propId }
+            return false
         }
     }
 
