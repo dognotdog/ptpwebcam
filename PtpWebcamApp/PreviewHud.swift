@@ -149,8 +149,8 @@ struct PreviewHud: View {
     /// vary by mode — Daylight Tune 0xD01A, Color Temp Tune 0xD150,
     /// Sony G-M 0xD210, etc.) that don't map to the semantic enum.
     @State private var expandedPropId: UInt32? = nil
-    /// An ISO waiting to be sent after Auto ISO was turned off (`setIso`).
-    @State private var pendingIso: DispatchWorkItem?
+    /// ISO and shutter speed values on their way to the camera.
+    @StateObject private var valueBuffer = ChipValueBuffer()
 
     /// Insets that position the chip rows and the camera-name
     /// label inside the borderless preview window.
@@ -279,6 +279,7 @@ struct PreviewHud: View {
         .onChange(of: visible) { newValue in
             if !newValue { expandedPropId = nil }
         }
+        .onChange(of: camera?.cameraId) { _ in valueBuffer.cancelAll() }
     }
 
     /// Per-chip slide-in distance. Picked so the leftmost (offset=0)
@@ -462,7 +463,9 @@ struct PreviewHud: View {
                              style: style,
                              expandedPropId: $expandedPropId)
                 } else if propId == cam.propertyId(for: .iso), let autoIso = cam.autoIsoProperty {
-                    let isOn = cam.isAutoIsoOn
+                    // Choosing a number turns Auto ISO off, so while one is
+                    // on its way the chip already shows the number.
+                    let isOn = cam.isAutoIsoOn && valueBuffer.value(for: propId) == nil
                     ChipPill(label: item.label,
                              propId: propId,
                              prop: prop,
@@ -470,19 +473,29 @@ struct PreviewHud: View {
                              onSelect: { setIso($0.uint32Value, propId: propId, on: cam) },
                              toggle: autoIso.writable
                                 ? ChipToggle(title: "Auto", isOn: isOn) {
+                                    valueBuffer.cancel(propId)
                                     cam.postSet(propertyId: autoIso.propertyId, value: isOn ? 0 : 1)
                                 }
                                 : nil,
-                             closedText: cam.autoIsoText,
+                             closedText: isOn ? cam.autoIsoText : nil,
                              currentIsSelectable: isOn,
+                             bufferedValue: { valueBuffer.value(for: propId) },
                              expandedPropId: $expandedPropId)
                         .help(isOn ? "Auto ISO is on: the camera picks the ISO itself." : "")
                 } else {
+                    let isBuffered = canBufferValues(for: propId, on: cam)
                     ChipPill(label: item.label,
                              propId: propId,
                              prop: prop,
                              format: { formatExtPropRaw($0, propId: propId, vendor: cam.vendor) },
-                             onSelect: { cam.postSet(propertyId: propId, value: $0.uint32Value) },
+                             onSelect: {
+                                 if isBuffered {
+                                     bufferValue($0.uint32Value, propId: propId, on: cam)
+                                 } else {
+                                     cam.postSet(propertyId: propId, value: $0.uint32Value)
+                                 }
+                             },
+                             bufferedValue: { valueBuffer.value(for: propId) },
                              expandedPropId: $expandedPropId)
                 }
             }
@@ -566,20 +579,117 @@ struct PreviewHud: View {
 }
 
 extension PreviewHud {
+    /// True for ISO and shutter speed on a camera that takes an exact value.
+    /// Some Sony bodies only step these up or down; their chips wait for the
+    /// camera after each click.
+    private func canBufferValues(for propId: UInt32, on cam: ExtCamera) -> Bool {
+        guard propId == cam.propertyId(for: .iso) || propId == cam.propertyId(for: .shutterSpeed),
+              let prop = cam.properties[propId] else { return false }
+        return !prop.incremental && !prop.isButton
+    }
+
     /// Sets the ISO, and turns Auto ISO off first if it is on. The camera's
     /// command slot holds one command at a time, so the ISO follows after a
     /// short delay and doesn't overwrite the first command.
     private func setIso(_ value: UInt32, propId: UInt32, on cam: ExtCamera) {
-        pendingIso?.cancel()
-        pendingIso = nil
-        guard cam.isAutoIsoOn, let autoIso = cam.autoIsoProperty else {
-            cam.postSet(propertyId: propId, value: value)
-            return
+        var delay: TimeInterval = 0
+        if cam.isAutoIsoOn, let autoIso = cam.autoIsoProperty, valueBuffer.value(for: propId) == nil {
+            cam.postSet(propertyId: autoIso.propertyId, value: 0)
+            delay = 0.25
         }
-        cam.postSet(propertyId: autoIso.propertyId, value: 0)
-        let work = DispatchWorkItem { cam.postSet(propertyId: propId, value: value) }
-        pendingIso = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        bufferValue(value, propId: propId, on: cam, delay: delay)
+    }
+
+    private func bufferValue(_ value: UInt32, propId: UInt32, on cam: ExtCamera, delay: TimeInterval = 0) {
+        guard let current = cam.properties[propId]?.value.uint32Value else { return }
+        valueBuffer.select(value, for: propId, current: current, delay: delay) {
+            cam.postSet(propertyId: propId, value: $0)
+        }
+    }
+}
+
+// MARK: - Quick clicks
+
+/// Lets a chip follow quick clicks without waiting for the camera.
+///
+/// The chip shows the chosen value at once. Nothing is queued: the buffer
+/// holds only the newest value per property and sends it as soon as
+/// `sendInterval` has passed since the last one, so the last choice always
+/// reaches the camera and older ones are dropped. The camera's report takes
+/// longer than that; the chip goes back to showing the camera's value
+/// `holdTime` after the last value was sent. By then it is the chosen value,
+/// unless the camera refused it or picked another one.
+@MainActor
+final class ChipValueBuffer: ObservableObject {
+    private struct Change {
+        var newest: UInt32
+        var sent: UInt32?
+        var sentAt: TimeInterval = 0
+        let send: (UInt32) -> Void
+        /// Either sends the newest value or ends the change.
+        var timer: DispatchWorkItem?
+        var isSendScheduled = false
+    }
+
+    @Published private var changes: [UInt32: Change] = [:]
+    /// A D800 and a Z8 took at most 0.13 s to accept a value.
+    private let sendInterval: TimeInterval = 0.15
+    /// Their reports arrived within about 1 s.
+    private let holdTime: TimeInterval = 1.5
+
+    /// The value to show instead of the camera's, if a change is under way.
+    func value(for propId: UInt32) -> UInt32? { changes[propId]?.newest }
+
+    /// `delay` holds back the first value of a change.
+    func select(_ value: UInt32, for propId: UInt32, current: UInt32,
+                delay: TimeInterval = 0, send: @escaping (UInt32) -> Void) {
+        if let change = changes[propId] {
+            changes[propId]?.newest = value
+            if !change.isSendScheduled {
+                scheduleSend(after: change.sentAt + sendInterval - Self.now, for: propId)
+            }
+        } else if value != current || delay > 0 {
+            changes[propId] = Change(newest: value, send: send)
+            scheduleSend(after: delay, for: propId)
+        }
+    }
+
+    func cancel(_ propId: UInt32) {
+        changes.removeValue(forKey: propId)?.timer?.cancel()
+    }
+
+    func cancelAll() {
+        for propId in Array(changes.keys) { cancel(propId) }
+    }
+
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private func scheduleSend(after delay: TimeInterval, for propId: UInt32) {
+        guard delay > 0 else { return sendNewest(for: propId) }
+        changes[propId]?.isSendScheduled = true
+        startTimer(delay, for: propId) { $0.sendNewest(for: propId) }
+    }
+
+    private func sendNewest(for propId: UInt32) {
+        guard var change = changes[propId] else { return }
+        change.isSendScheduled = false
+        if change.newest != change.sent {
+            change.sent = change.newest
+            change.sentAt = Self.now
+            change.send(change.newest)
+        }
+        changes[propId] = change
+        startTimer(change.sentAt + holdTime - Self.now, for: propId) { $0.cancel(propId) }
+    }
+
+    private func startTimer(_ delay: TimeInterval, for propId: UInt32, _ action: @escaping (ChipValueBuffer) -> Void) {
+        changes[propId]?.timer?.cancel()
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            action(self)
+        }
+        changes[propId]?.timer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timer)
     }
 }
 
@@ -639,6 +749,10 @@ struct ChipPill: View {
     /// Clicking the current value in the open chip selects it, instead of
     /// closing the chip. For when another setting overrides the value.
     var currentIsSelectable = false
+    /// The value to show instead of the camera's while it is on its way
+    /// there. A closure, so that a click always continues from the newest
+    /// value, even if the chip hasn't been redrawn since the last one.
+    var bufferedValue: () -> UInt32? = { nil }
     /// The PreviewHud-wide "which chip is open" state. Each pill
     /// matches against its own `propId`; tapping to expand sets it,
     /// tapping again or hovering out clears it.
@@ -650,7 +764,12 @@ struct ChipPill: View {
     /// a side slot) cancels the collapse before it fires. See the
     /// `.onHover` handler at the bottom of `body`.
     @State private var pendingCollapse: DispatchWorkItem?
+    /// The last step made by a click, see `wheelClicked(atX:interactive:)`.
+    @State private var lastStep: (direction: Int, time: TimeInterval)?
 
+    /// How long the wheel takes to slide to the next value. Clicks don't
+    /// wait for it.
+    private let slideDuration: TimeInterval = 0.12
 
     /// Vertical content height the chip uses. Picked to match the
     /// natural height of the callout-bold-monospaced text so we don't
@@ -843,9 +962,7 @@ struct ChipPill: View {
         // expansion is gated by `interactive` so we never try to
         // step through a non-enum property.
         let allValues = prop.enumValues ?? [prop.value]
-        let currentIdx = allValues.firstIndex {
-            $0.uint32Value == prop.value.uint32Value
-        } ?? 0
+        let currentIdx = currentIndex(in: allValues)
         let metrics = computeWheelMetrics(
             for: allValues, currentIdx: currentIdx, isExpanded: isExpanded)
         ZStack(alignment: .leading) {
@@ -869,11 +986,59 @@ struct ChipPill: View {
         // slide.
         .offset(x: -metrics.viewportStart)
         .clipped()
+        .contentShape(WheelClickArea())
+        .gesture(SpatialTapGesture().onEnded { wheelClicked(atX: $0.location.x, interactive: interactive) })
         // Driver: when the current index moves, every slot's
         // opacity, the strip's offset, and the chip's intrinsic
         // width all change in lockstep.
-        .animation(.easeInOut(duration: 0.22), value: currentIdx)
+        .animation(.easeInOut(duration: slideDuration), value: currentIdx)
         .animation(.easeInOut(duration: 0.22), value: isExpanded)
+    }
+
+    private func currentIndex(in values: [NSNumber]) -> Int {
+        let current = bufferedValue() ?? prop.value.uint32Value
+        return values.firstIndex { $0.uint32Value == current } ?? 0
+    }
+
+    /// The wheel plus the chip's right margin. When the value there gets
+    /// shorter, the pointer can end up on the margin between two clicks.
+    private struct WheelClickArea: Shape {
+        func path(in rect: CGRect) -> Path {
+            Path(CGRect(x: rect.minX, y: rect.minY, width: rect.width + 6, height: rect.height))
+        }
+    }
+
+    /// Handles a click on the open wheel. It is worked out from where the
+    /// values come to rest, not from the sliding text, so clicks during the
+    /// slide count too and continue from the newest value.
+    private func wheelClicked(atX x: CGFloat, interactive: Bool) {
+        let values = prop.enumValues ?? [prop.value]
+        let idx = currentIndex(in: values)
+        let metrics = computeWheelMetrics(for: values, currentIdx: idx, isExpanded: true)
+        let distance = x + metrics.viewportStart - metrics.centers[idx]
+        let reach = (metrics.widths[idx] + Self.wheelSlotSpacing) / 2
+        var direction = distance < -reach ? -1 : (distance > reach ? 1 : 0)
+        let now = ProcessInfo.processInfo.systemUptime
+        // The value just chosen may already be under the pointer. A quick
+        // click there means another step, not "close the chip".
+        if direction == 0, bufferedValue() != nil, let lastStep, now - lastStep.time < 0.3 {
+            direction = lastStep.direction
+        }
+        if direction != 0 {
+            lastStep = (direction, now)
+            if values.indices.contains(idx + direction) { onSelect(values[idx + direction]) }
+        } else {
+            currentValueClicked(values[idx], isExpanded: true, interactive: interactive)
+        }
+    }
+
+    private func currentValueClicked(_ value: NSNumber, isExpanded: Bool, interactive: Bool) {
+        guard interactive else { return }
+        if isExpanded && currentIsSelectable {
+            onSelect(value)
+        } else {
+            expandedPropId = isExpanded ? nil : propId
+        }
     }
 
     /// One slot of the wheel. Each slot uses its own natural width
@@ -908,25 +1073,10 @@ struct ChipPill: View {
             default: opacity = 0.0
             }
         }
-        return Button {
-            if absDx == 0 {
-                guard interactive else { return }
-                if isExpanded && currentIsSelectable {
-                    onSelect(value)
-                } else {
-                    expandedPropId = isExpanded ? nil : propId
-                }
-            } else {
-                onSelect(value)
-            }
-        } label: {
-            Text(valueStr)
-                .font(.callout.monospacedDigit().bold())
-                .foregroundStyle(.primary)
-                .frame(width: metrics.widths[idx], height: chipHeight)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        return Text(valueStr)
+            .font(.callout.monospacedDigit().bold())
+            .foregroundStyle(.primary)
+            .frame(width: metrics.widths[idx], height: chipHeight)
         .opacity(opacity)
         // Absolute positioning within the ZStack — each slot
         // claims its own slice of the strip's x axis based on the
@@ -934,8 +1084,16 @@ struct ChipPill: View {
         // shifts the whole strip so the visible slots fill the
         // viewport.
         .position(x: metrics.centers[idx], y: chipHeight / 2)
-        // Hit-test only the slots the user can actually see.
-        .allowsHitTesting(absDx <= (isExpanded ? 1 : 0))
+        // `wheelClicked` handles the mouse; this is for VoiceOver.
+        .accessibilityHidden(absDx > (isExpanded ? 1 : 0))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            if absDx == 0 {
+                currentValueClicked(value, isExpanded: isExpanded, interactive: interactive)
+            } else {
+                onSelect(value)
+            }
+        }
     }
 
     /// Compute the wheel's layout metrics. Each value's slot is
