@@ -15,13 +15,14 @@ import ImageIO
 @main
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
-    // While the status-bar menu is open we must NOT call `statusItem.menu = …`
-    // (which is what rebuildMenu does) — reassigning the menu collapses it,
-    // killing the Sony +/- stepper interaction mid-click. So when a property-
-    // state update arrives during this window we just refresh the model and
-    // set `rebuildPending`; `menuDidClose` flushes it.
+    // The status menu is filled each time it opens and then left alone until it
+    // closes, so that a camera update can't end a Sony +/- stepper interaction.
+    private let statusMenu = NSMenu()
     private var isStatusMenuOpen = false
-    private var rebuildPending   = false
+    /// The screen the status menu is opening on, while it opens.
+    private var statusMenuScreen: NSScreen?
+    /// The displays on which the menu last had one submenu per camera.
+    private var submenuDisplays: Set<UInt32> = []
 
     private let logger = Logger(subsystem: "org.ptpwebcam.PtpWebcamApp.PtpCameraAgent", category: "Agent")
     private static let agentLog = Logger(subsystem: "org.ptpwebcam.PtpWebcamApp.PtpCameraAgent", category: "AgentLog")
@@ -241,9 +242,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let receiver = CameraStreamReceiver(queue: propertyStreamQueue)
         receiver.onError = { msg in AppDelegate.error(msg) }
         receiver.onPayload = { [weak self] data in
-            // Stay off the receiver queue for the menu rebuild +
-            // sticky-replay side effects — those touch AppKit /
-            // `extCameras` state which expects main-thread access.
+            // Stay off the receiver queue: the sticky-replay side effects
+            // touch `extCameras` state, which expects main-thread access.
             DispatchQueue.main.async { [weak self] in
                 self?.processPropertyStateJson(data)
             }
@@ -345,7 +345,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         extCameras.removeAll()
         stickyApplied.removeAll()
         pendingStickyPicks.removeAll()
-        rebuildMenu()
         darwin_notify_post(kDarwinCameraStateRepublish)
     }
 
@@ -362,7 +361,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             statusItem.button?.title = "PTP"
         }
-        rebuildMenu()
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
 
         uvcMonitor.onChange = { [weak self] in self?.uvcCamerasChanged() }
         uvcMonitor.start()
@@ -466,10 +466,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Listen for cross-process claim-state announcements
         // (currently posted by the host app's chip-tile button
         // and by our own sendClaimCommand). The handler mirrors
-        // the announcement into `claimedCameraKeys` and rebuilds
-        // the menu so the checkmark / "click to claim" suffix
-        // stays in sync with whatever process initiated the
-        // change. We unconditionally re-register the slot for
+        // the announcement into `claimedCameraKeys` so the menu's
+        // checkmark / "click to claim" suffix stays in sync with
+        // whatever process initiated the change. We unconditionally re-register the slot for
         // reads each time the dispatch fires because the slot
         // token is process-scoped — a single `register_check`
         // up front is also valid, but the post-time read is
@@ -893,7 +892,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // PTP Webcam can't open the camera so they can investigate.
         extCameras[cameraId]?.blockingApps = culprits
         extCameras[cameraId]?.isBusyUnknownHolder = culprits.isEmpty
-        rebuildMenu()
     }
 
     /// Observer for `NSWorkspace.didTerminateApplicationNotification`.
@@ -935,7 +933,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if !nowUnblocked.isEmpty {
             AppDelegate.log("PtpCameraAgent: \(bundleId) terminated — retrying \(nowUnblocked.count) camera(s)")
-            rebuildMenu()
             // Brief delay so ptpcamerad (now without its last client) has
             // time to actually release the USB device before we try
             // again. Empirically ptpcamerad shuts down within a few
@@ -946,10 +943,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.retryClaim(for: cid)
                 }
             }
-        } else {
-            // App was a blocker but other blockers remain — just refresh
-            // the menu so the user sees the shortened list.
-            rebuildMenu()
         }
     }
 
@@ -999,9 +992,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Wire-format parsing now lives in the shared `ExtCamera.parse`
         // function (see CameraModel.swift). This wrapper only applies
         // the agent-specific side effects: blocked-app continuity,
-        // auto-claim on first publish, sticky-property replay, and
-        // menu rebuild. The host app's HUD uses the same parser and
-        // skips all of these.
+        // auto-claim on first publish, and sticky-property replay.
+        // The host app's HUD uses the same parser and skips all of
+        // these.
         let parsed = ExtCamera.parse(jsonData: jsonData)
         switch parsed {
         case .invalid:
@@ -1015,7 +1008,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pendingStickyPicks.removeValue(forKey: cameraId)
             releasedCameraIds.remove(cameraId)
             AppDelegate.log("PtpCameraAgent: camera removed from menu: \(cameraId)")
-            rebuildMenu()
             return
         case .camera(var newCam):
             // Preserve a previously-set `blockingApps` / `isBusyUnknownHolder`
@@ -1067,7 +1059,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AppDelegate.log("PtpCameraAgent: property state for \(cameraId) claimKey=\(newCam.claimKey) props=\(newCam.properties.count)")
 
             applySideEffects(for: newCam)
-            rebuildMenu()
         }
     }
 
@@ -1102,10 +1093,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stickyApplied.insert(cameraId)
             replayStickyValues(cameraId: cameraId, propIds: Self.stickyPropIds[vendor] ?? [])
         }
-
-        // Note: `rebuildMenu()` is invoked by `processPropertyStateJson`
-        // after this returns — kept there so disconnect and update paths
-        // are symmetric.
     }
 
     /// Save the picks that this publish shows the camera has taken over.
@@ -1244,11 +1231,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Dispatch handler for `kDarwinClaimAnnounce`. Reads the
     /// packed payload, derives the claim key, and updates
-    /// `claimedCameraKeys` + rebuilds the menu. Idempotent: if
-    /// the announcement matches our existing state (we just
-    /// posted it ourselves, or it duplicates a prior post)
-    /// nothing changes and we still rebuild — cheap and avoids
-    /// a stale check on every fire.
+    /// `claimedCameraKeys`. Idempotent: if the announcement
+    /// matches our existing state (we just posted it ourselves,
+    /// or it duplicates a prior post) nothing changes.
     private func handleClaimAnnouncement() {
         var packed: UInt64 = 0
         darwin_notify_get_state(claimAnnounceSlotToken, &packed)
@@ -1288,12 +1273,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let changed = was != claiming
         claimedCameraKeys = keys
         AppDelegate.log("PtpCameraAgent: claim announce \(claiming ? "claim" : "release") \(camera.claimKey) changed=\(changed)")
-        // Rebuild even when not changed — the announcement is
-        // the canonical "the user's intent moved" event, and a
-        // redundant rebuild is cheaper than reasoning about
-        // whether something else (UI state, blockingApps, etc.)
-        // needs a redraw.
-        rebuildMenu()
     }
 
     private func crc32OfString(_ s: String) -> UInt32 {
@@ -1361,32 +1340,57 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Status Bar Menu
 
-    func rebuildMenu() {
-        // Defer if the menu is currently open — see `isStatusMenuOpen`.
-        if isStatusMenuOpen {
-            rebuildPending = true
-            return
+    /// Fills the status menu for the screen it is opening on: a flat list of all
+    /// cameras and their settings if that fits, otherwise one submenu per camera.
+    private func populateStatusMenu(on screen: NSScreen?) {
+        fillStatusMenu(usingSubmenus: false)
+        guard let screen else { return }
+        let display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+        if Self.needsSubmenus(flatHeight: statusMenu.size.height,
+                              screenHeight: screen.visibleFrame.height,
+                              hadSubmenus: submenuDisplays.contains(display)) {
+            submenuDisplays.insert(display)
+            fillStatusMenu(usingSubmenus: true)
+        } else {
+            submenuDisplays.remove(display)
         }
+    }
+
+    /// Whether the flat list is too tall for a screen. `screenHeight` excludes the menu bar.
+    static func needsSubmenus(flatHeight: CGFloat, screenHeight: CGFloat, hadSubmenus: Bool) -> Bool {
+        // macOS 26 keeps a menu 6 to 7 points shorter than the screen's visible frame.
+        let available = screenHeight - 8
+        // Go back to the flat list only with two rows (24 points each) to spare, so that
+        // the layout doesn't change back and forth when a row comes or goes.
+        return flatHeight > (hadSubmenus ? available - 48 : available)
+    }
+
+    private func fillStatusMenu(usingSubmenus: Bool) {
+        statusMenu.removeAllItems()
         menuActionHolders = []
-        let menu = NSMenu()
-        menu.delegate = self
 
         if extCameras.isEmpty && uvcMenus.isEmpty {
             let item = NSMenuItem(title: "No Cameras Connected", action: nil, keyEquivalent: "")
             item.isEnabled = false
-            menu.addItem(item)
+            statusMenu.addItem(item)
         }
 
-        for camera in extCameras.values {
-            addExtCameraMenu(camera, to: menu)
+        // A dictionary has no fixed order, so sort to keep each camera in its place.
+        let cameras = extCameras.values.sorted {
+            ($0.name, $0.claimKey, $0.cameraId) < ($1.name, $1.claimKey, $1.cameraId)
+        }
+        for camera in cameras {
+            if usingSubmenus {
+                addExtCameraSubmenu(camera, to: statusMenu)
+            } else {
+                addExtCameraRows(camera, to: statusMenu)
+            }
         }
 
         if !uvcMenus.isEmpty {
-            menu.addItem(NSMenuItem.separator())
+            if !usingSubmenus { statusMenu.addItem(NSMenuItem.separator()) }
             for uvcMenu in uvcMenus {
-                // The items outlive the menu they are in, so take them out of the previous one.
-                uvcMenu.item.menu?.removeItem(uvcMenu.item)
-                menu.addItem(uvcMenu.item)
+                statusMenu.addItem(uvcMenu.item)
             }
         }
 
@@ -1394,14 +1398,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // (subscription / project info) without the user having to find the
         // App's Dock icon. Routes via the `ptpwebcam://about` URL scheme so
         // we don't need an XPC channel from the agent to the app process.
-        menu.addItem(NSMenuItem.separator())
+        statusMenu.addItem(NSMenuItem.separator())
         let aboutItem = NSMenuItem(title: "About PTP Webcam…",
                                    action: #selector(openAboutAction(_:)),
                                    keyEquivalent: "")
         aboutItem.target = self
-        menu.addItem(aboutItem)
-
-        statusItem.menu = menu
+        statusMenu.addItem(aboutItem)
     }
 
     private func uvcCamerasChanged() {
@@ -1412,24 +1414,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let title = isNameShared ? "\(camera.name) @\(String(format: "0x%08X", camera.locationId))" : camera.name
             return UvcCameraMenu(camera: camera, title: title)
         }
-        rebuildMenu()
     }
 
-    // MARK: - NSMenuDelegate (status-bar menu open/close tracking)
+    // MARK: - NSMenuDelegate (only the status menu has us as its delegate)
+
+    func confinementRect(for menu: NSMenu, on screen: NSScreen?) -> NSRect {
+        // Only used to learn the screen: macOS asks this before `menuNeedsUpdate`.
+        statusMenuScreen = screen
+        return .zero   // the default position
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard !isStatusMenuOpen else { return }
+        populateStatusMenu(on: statusMenuScreen ?? statusItem.button?.window?.screen)
+    }
 
     func menuWillOpen(_ menu: NSMenu) {
-        // Only the top-level status menu has us as delegate; submenus don't.
         isStatusMenuOpen = true
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isStatusMenuOpen = false
-        // Flush any property-state update that arrived while the menu was
-        // open (and therefore couldn't safely trigger a rebuild).
-        if rebuildPending {
-            rebuildPending = false
-            rebuildMenu()
-        }
+        statusMenuScreen = nil
     }
 
     /// Opens the App's main window. Posted as a `ptpwebcam://about` URL so
@@ -1441,36 +1447,67 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(url)
     }
 
-    private func addExtCameraMenu(_ camera: ExtCamera, to menu: NSMenu) {
-        menu.addItem(NSMenuItem.separator())
-
-        let isClaimed = claimedCameraKeys.contains(camera.claimKey)
-
-        // Single clickable camera header that doubles as the claim toggle.
-        //   Claimed:    "<Camera Name> [serial]"                  with checkmark, click to release
-        //   Unclaimed:  "<Camera Name> [serial] (click to claim)" no checkmark
-        // Experimental bodies — anything not in our verified list — get an
-        // "(experimental)" suffix so users know the support hasn't been
-        // tested against real hardware and may have gaps or rough edges.
+    /// The camera's name, serial number and an "(experimental)" suffix for
+    /// bodies that aren't in our verified list, so users know the support hasn't
+    /// been tested against real hardware and may have gaps or rough edges.
+    private func menuTitle(for camera: ExtCamera) -> String {
         let displaySerial = camera.displaySerial
         let nameWithSerial = displaySerial.isEmpty
             ? camera.name
             : "\(camera.name) [\(displaySerial)]"
-        let isExperimental = !isCameraVerified(vid: camera.vid, pid: camera.pid)
-        let nameWithFlag = isExperimental
-            ? "\(nameWithSerial) (experimental)"
-            : nameWithSerial
-        let title = isClaimed ? nameWithFlag : "\(nameWithFlag) (click to claim)"
-        let header = NSMenuItem(title: title,
+        return isCameraVerified(vid: camera.vid, pid: camera.pid)
+            ? nameWithSerial
+            : "\(nameWithSerial) (experimental)"
+    }
+
+    /// Adds a camera to the flat list: its header, then its settings.
+    private func addExtCameraRows(_ camera: ExtCamera, to menu: NSMenu) {
+        menu.addItem(NSMenuItem.separator())
+        addClaimRow(camera, to: menu)
+        if claimedCameraKeys.contains(camera.claimKey) {
+            addExtCameraSettings(camera, to: menu, indent: "  ")
+        }
+    }
+
+    /// Adds a camera as one row, with a submenu for its settings.
+    private func addExtCameraSubmenu(_ camera: ExtCamera, to menu: NSMenu) {
+        // Clicking a row that has a submenu still runs its action (seen on macOS 26),
+        // so the row claims and releases the camera as it does in the flat list.
+        let item = addClaimRow(camera, to: menu)
+        guard claimedCameraKeys.contains(camera.claimKey) else { return }
+        if camera.properties.isEmpty {
+            // Show a problem without the submenu having to be opened.
+            if !camera.blockingApps.isEmpty {
+                item.title += " ⚠ Held by Other App"
+            } else if camera.isBusyUnknownHolder {
+                item.title += " ⚠ Busy"
+            }
+        }
+        let submenu = NSMenu()
+        addExtCameraSettings(camera, to: submenu, indent: "")
+        item.submenu = submenu
+    }
+
+    /// Single clickable camera header that doubles as the claim toggle.
+    ///   Claimed:    "<Camera Name> [serial]"                  with checkmark, click to release
+    ///   Unclaimed:  "<Camera Name> [serial] (click to claim)" no checkmark
+    @discardableResult
+    private func addClaimRow(_ camera: ExtCamera, to menu: NSMenu) -> NSMenuItem {
+        let isClaimed = claimedCameraKeys.contains(camera.claimKey)
+        let title = menuTitle(for: camera)
+        let header = NSMenuItem(title: isClaimed ? title : "\(title) (click to claim)",
                                 action: #selector(claimCameraAction(_:)),
                                 keyEquivalent: "")
         header.target = self
         header.representedObject = camera.cameraId
         header.state = isClaimed ? .on : .off
         menu.addItem(header)
+        return header
+    }
 
-        if !isClaimed { return }
-
+    /// Adds the rows for a claimed camera's state, settings and actions.
+    /// `indent` sets them off from the camera's header in the flat list.
+    private func addExtCameraSettings(_ camera: ExtCamera, to menu: NSMenu, indent: String) {
         if camera.properties.isEmpty {
             if !camera.blockingApps.isEmpty {
                 // Extension reported USB busy and the agent identified the
@@ -1478,7 +1515,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // dialog that walks through terminating them.
                 let names = camera.blockingApps.map { $0.displayName }.joined(separator: ", ")
                 _ = names
-                let item = NSMenuItem(title: "  ⚠ Camera Held by Other App…",
+                let item = NSMenuItem(title: "\(indent)⚠ Camera Held by Other App…",
                                       action: #selector(promptReleaseBlockedCameraAction(_:)),
                                       keyEquivalent: "")
                 item.target = self
@@ -1491,12 +1528,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // we don't track (third-party tether app, browser-based
                 // WebUSB, etc.) has the device. No actionable terminate,
                 // but the user still sees the camera isn't accessible.
-                let item = NSMenuItem(title: "  ⚠ Camera Busy",
+                let item = NSMenuItem(title: "\(indent)⚠ Camera Busy",
                                       action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 menu.addItem(item)
             } else {
-                let item = NSMenuItem(title: "  Opening PTP session…", action: nil, keyEquivalent: "")
+                let item = NSMenuItem(title: "\(indent)Opening PTP session…", action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 menu.addItem(item)
             }
@@ -1507,7 +1544,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // item lives here so it doesn't appear while the camera is still
         // being claimed / opened — clicking it before properties were
         // discovered just opened a black preview window.
-        let previewItem = NSMenuItem(title: "  Preview Video Stream…",
+        let previewItem = NSMenuItem(title: "\(indent)Preview Video Stream…",
                                      action: #selector(showPreviewAction(_:)),
                                      keyEquivalent: "")
         previewItem.target = self
@@ -1636,7 +1673,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Panasonic controls are untested: say so above them.
         if vendor == .panasonic,
            panasonicUiList.contains(where: { $0.map { camera.properties[$0] != nil } ?? false }) {
-            let header = NSMenuItem(title: "  Experimental controls", action: nil, keyEquivalent: "")
+            let header = NSMenuItem(title: "\(indent)Experimental controls", action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
         }
@@ -1677,12 +1714,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // same as before.
             let valueStr = camera.formattedValue(forPropertyId: propId)
                 ?? formatExtPropValue(prop, vendor: vendor)
-            let item = NSMenuItem(title: "  \(displayName): \(valueStr)", action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: "\(indent)\(displayName): \(valueStr)", action: nil, keyEquivalent: "")
             if camera.needsLiveView(toChange: propId) {
                 item.title += " (open the preview to change)"
                 item.isEnabled = false
             } else {
-                item.submenu = buildExtPropSubmenu(prop, propId: propId, camera: camera, vendor: vendor, parentItem: item)
+                item.submenu = buildExtPropSubmenu(prop, propId: propId, camera: camera, vendor: vendor, parentItem: item, indent: indent)
             }
             menu.addItem(item)
         }
@@ -1713,7 +1750,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }()
         if supportsAf {
             menu.addItem(NSMenuItem.separator())
-            let afItem = NSMenuItem(title: "  Autofocus",
+            let afItem = NSMenuItem(title: "\(indent)Autofocus",
                                     action: #selector(extAutofocusAction(_:)),
                                     keyEquivalent: "")
             afItem.target = self
@@ -1728,7 +1765,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // no enum).
     private func buildExtPropSubmenu(_ prop: ExtCameraProperty, propId: UInt32,
                                      camera: ExtCamera, vendor: ProtocolFamily = .unknown,
-                                     parentItem: NSMenuItem? = nil) -> NSMenu? {
+                                     parentItem: NSMenuItem? = nil,
+                                     indent: String = "") -> NSMenu? {
         guard prop.writable else { return nil }
         // Some cameras (notably Sony A7) report intrinsically read-only sensor
         // properties as writable in GetAllPropData. Suppress submenu building
@@ -1771,7 +1809,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let enumValues = prop.enumValues, enumValues.count >= 2 {
             return buildSonyStepperSubmenu(prop, propId: propId, enumValues: enumValues,
                                            cameraId: camera.cameraId, vendor: vendor,
-                                           parentItem: parentItem)
+                                           parentItem: parentItem, indent: indent)
         }
 
         // Enum list (discrete values).
@@ -1822,7 +1860,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return buildSliderSubmenu(prop, propId: propId, cameraId: camera.cameraId,
                                      rMin: rMin.doubleValue, rMax: rMax.doubleValue,
                                      rStep: rStep.doubleValue, vendor: vendor,
-                                     parentItem: parentItem)
+                                     parentItem: parentItem, indent: indent)
         }
 
         return nil
@@ -1932,7 +1970,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func buildSonyStepperSubmenu(_ prop: ExtCameraProperty, propId: UInt32,
                                          enumValues: [NSNumber], cameraId: String,
                                          vendor: ProtocolFamily,
-                                         parentItem: NSMenuItem?) -> NSMenu {
+                                         parentItem: NSMenuItem?, indent: String) -> NSMenu {
         let displayName = displayName(for: propId, vendor: vendor) ?? String(format: "0x%04X", propId)
         let stepper = SonyStepperView(
             propId: propId, enumValues: enumValues, currentValue: prop.value, vendor: vendor
@@ -1941,7 +1979,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let parentItem {
             stepper.onDisplay = { [weak parentItem] formatted in
-                parentItem?.title = "  \(displayName): \(formatted)"
+                parentItem?.title = "\(indent)\(displayName): \(formatted)"
             }
         }
         // Keep the view alive for the menu's lifetime. NSMenuItem.view retains
@@ -1961,7 +1999,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     cameraId: String,
                                     rMin: Double, rMax: Double, rStep: Double,
                                     vendor: ProtocolFamily = .unknown,
-                                    parentItem: NSMenuItem? = nil) -> NSMenu {
+                                    parentItem: NSMenuItem? = nil, indent: String) -> NSMenu {
         let displayName = displayName(for: propId, vendor: vendor) ?? String(format: "0x%04X", propId)
         let holder = SliderActionHolder(propId: propId, rangeMin: rMin, rangeStep: rStep) {
             [weak self] val in self?.postPropertyCommand(cameraId: cameraId, propId: propId, value: NSNumber(value: val))
@@ -1970,7 +2008,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             holder.onDisplay = { [weak self, weak parentItem] val in
                 guard let self, let parentItem else { return }
                 let formatted = formatExtPropRaw(NSNumber(value: val), propId: propId, vendor: vendor)
-                parentItem.title = "  \(displayName): \(formatted)"
+                parentItem.title = "\(indent)\(displayName): \(formatted)"
             }
         }
         menuActionHolders.append(holder)
@@ -2101,7 +2139,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 extCameras[cid]?.blockingApps.removeAll()
                 affected.append(cid)
             }
-            rebuildMenu()
             for cid in affected { retryClaim(for: cid) }
             return
         }
@@ -2220,7 +2257,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let serial = parts.count > 2 ? String(parts[2...].joined(separator: ":")) : ""
         AppDelegate.log("PtpCameraAgent: \(claiming ? "claiming" : "releasing") \(camera.claimKey)")
         sendClaimCommand(vid: vid, pid: pid, serial: serial, claim: claiming)
-        rebuildMenu()
     }
 
 }
