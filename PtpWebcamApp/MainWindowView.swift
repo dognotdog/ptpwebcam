@@ -421,6 +421,20 @@ extension Notification.Name {
     static let mainWindowNaturalHeightChanged = Notification.Name("org.ptpwebcam.mainWindowNaturalHeightChanged")
 }
 
+/// Outlines a camera card while the pointer is over it, to show that it can be clicked.
+private struct HoverOutline: ViewModifier {
+    @State private var isHovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(isHovering ? 0.3 : 0), lineWidth: 1))
+            .onHover { isHovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: isHovering)
+    }
+}
+
 private extension UvcCameraMonitor {
     /// The main window's monitor. It finds UVC cameras through USB, so it needs
     /// no AVFoundation device discovery (see the note at the top of this file).
@@ -755,6 +769,7 @@ struct MainWindowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .modifier(HoverOutline())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(camera.name)
         .accessibilityValue("not claimed")
@@ -765,7 +780,7 @@ struct MainWindowView: View {
         // sentence is appended only when it conveys new info
         // (experimental / unsupported) — for a confirmed
         // camera the click-to-claim line stands on its own.
-        .help(tooltipText(action: "Claim camera.", support: support))
+        .help(tooltipText(action: "Claim camera.", serial: camera.displaySerial, support: support))
     }
 
     /// Show an NSAlert asking the user to confirm claiming this
@@ -853,6 +868,7 @@ struct MainWindowView: View {
     /// path can substitute its placeholder-style version.
     private func claimedCameraChip(for camera: ExtCamera) -> some View {
         previewChip(name: camera.name,
+                    serial: camera.displaySerial,
                     icon: Image(nsImage: Self.menuBarStyleIcon),
                     support: supportStatus(for: camera),
                     readiness: readinessState(for: camera)) {
@@ -864,7 +880,11 @@ struct MainWindowView: View {
     /// the streaming state comes from the extension, which doesn't
     /// handle UVC cameras.
     private func uvcCameraChip(for camera: UvcCamera) -> some View {
-        previewChip(name: camera.name, icon: Image(nsImage: uvcCameraIcon), support: .supported, readiness: nil) {
+        previewChip(name: camera.name,
+                    serial: camera.serial,
+                    icon: Image(nsImage: uvcCameraIcon),
+                    support: .supported,
+                    readiness: nil) {
             (NSApp.delegate as? AppDelegate)?.openPreview(
                 cameraName: camera.name,
                 uvcId: UvcCaptureId(value: camera.captureId))
@@ -872,6 +892,7 @@ struct MainWindowView: View {
     }
 
     private func previewChip(name: String,
+                             serial: String,
                              icon: Image,
                              support: CameraSupportStatus,
                              readiness: CameraReadinessState?,
@@ -983,6 +1004,7 @@ struct MainWindowView: View {
                                           // not just opaque label pixels
         }
         .buttonStyle(.plain)
+        .modifier(HoverOutline())
         // Collapse the entire chip's child views (icon + name +
         // qualifier + dot) into a single accessibility element
         // that we curate by hand. Without this, VoiceOver would
@@ -1004,7 +1026,7 @@ struct MainWindowView: View {
         // click action ("opens live preview") and appends the
         // support-tier explanation only when it adds information
         // beyond "this is a verified camera".
-        .help(tooltipText(action: "Open the live preview.", support: support))
+        .help(tooltipText(action: "Open the live preview.", serial: serial, support: support))
     }
 
     /// Build the hover-tooltip string. Always opens with the
@@ -1012,13 +1034,17 @@ struct MainWindowView: View {
     /// happens if I click?"); the support-tier sentence is only
     /// appended for experimental / unsupported cameras where the
     /// extra context changes the user's expectations of what
-    /// they'll see after clicking.
+    /// they'll see after clicking. The serial number is on a
+    /// line of its own.
     private func tooltipText(action: String,
+                              serial: String,
                               support: CameraSupportStatus) -> String {
+        let serialLine = serial.isEmpty
+            ? "This camera doesn't report a serial number."
+            : "Serial number: \(serial)"
         switch support {
-        case .supported:    return action
-        case .experimental: return "\(action) \(support.tooltip)"
-        case .unknown:      return "\(action) \(support.tooltip)"
+        case .supported:              return "\(action)\n\(serialLine)"
+        case .experimental, .unknown: return "\(action) \(support.tooltip)\n\(serialLine)"
         }
     }
 

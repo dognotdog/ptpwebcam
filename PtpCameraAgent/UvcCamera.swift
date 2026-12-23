@@ -133,6 +133,8 @@ struct UvcControlState {
 /// Video isn't involved: macOS itself presents the camera to apps.
 final class UvcCamera: ObservableObject {
     let name: String
+    /// The USB serial number, or empty when the camera doesn't report one.
+    let serial: String
     let locationId: UInt32
     /// Location, vendor and product ID in one number: the value of the hex string
     /// that macOS uses as the `AVCaptureDevice.uniqueID` of a UVC camera.
@@ -143,9 +145,10 @@ final class UvcCamera: ObservableObject {
     private let interface: UvcControlInterface
     private let queue: DispatchQueue
 
-    fileprivate init(name: String, locationId: UInt32, vendor: Int, product: Int,
+    fileprivate init(name: String, serial: String, locationId: UInt32, vendor: Int, product: Int,
                      interface: UvcControlInterface, queue: DispatchQueue) {
         self.name = name
+        self.serial = serial
         self.locationId = locationId
         captureId = UInt64(locationId) << 32 | UInt64(UInt16(truncatingIfNeeded: vendor)) << 16
             | UInt64(UInt16(truncatingIfNeeded: product))
@@ -394,6 +397,8 @@ final class UvcCameraMonitor: ObservableObject {
             let vendor = number("idVendor"), product = number("idProduct")
             let location = UInt32(truncatingIfNeeded: number("locationID"))
             let name = Self.cameraName(of: service)
+            let serial = (Self.property("USB Serial Number", of: service) as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let id = "\(name) \(String(format: "%04x:%04x @%08x", vendor, product, location))"
 
             if Self.blocked[vendor]?.contains(product) == true {
@@ -408,7 +413,7 @@ final class UvcCameraMonitor: ObservableObject {
             presentEntries.insert(entry)
             let queue = DispatchQueue(label: "org.ptpwebcam.uvc.\(entry)")
             queue.async { [weak self] in
-                let camera = UvcCamera(name: name, locationId: location, vendor: vendor, product: product,
+                let camera = UvcCamera(name: name, serial: serial, locationId: location, vendor: vendor, product: product,
                                        interface: interface, queue: queue)
                 DispatchQueue.main.async {
                     // It may have been unplugged while its controls were being read.
