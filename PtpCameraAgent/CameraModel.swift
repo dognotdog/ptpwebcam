@@ -192,6 +192,13 @@ extension ExtCamera {
         return nil
     }
 
+    /// True if this property can't be changed until live view runs: the D800
+    /// refuses LiveViewExposurePreview (0xD1A5) while LiveViewStatus
+    /// (0xD1A2) is 0.
+    func needsLiveView(toChange propId: UInt32) -> Bool {
+        vendor == .nikon && propId == 0xD1A5 && properties[0xD1A2]?.value.boolValue == false
+    }
+
     /// PTP vendor-extension codes Canon EOS uses for its UI properties.
     /// Other vendors also occupy parts of the 0xD1xx range with different
     /// meanings, so these IDs must only be matched on a Canon body.

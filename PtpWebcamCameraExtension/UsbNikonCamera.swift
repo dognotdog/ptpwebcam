@@ -614,6 +614,22 @@ final class UsbNikonCamera: UsbPtpCameraBase {
         waitWhileDeviceBusy(context: "mirror settle")
         logLiveViewState("after stop + settle")
         restoreRecordingMedia()
+        refreshLiveViewProperties()
+    }
+
+    /// Read the properties that depend on live view again once it has
+    /// stopped: events are only polled in the frame loop, so nothing else
+    /// would report the change. A D800 refuses writes to
+    /// LiveViewExposurePreview (0xD1A5) with 0xA005 while live view is off.
+    private func refreshLiveViewProperties() {
+        guard !closing else { return }
+        for propId in [PTP_PROP_NIKON_LV_STATUS, PTP_PROP_NIKON_LV_EXPOSURE_PREVIEW]
+        where discoveredProperties[UInt32(propId)] != nil {
+            refreshProperty(propId)
+        }
+        if let preview = discoveredProperties[UInt32(PTP_PROP_NIKON_LV_EXPOSURE_PREVIEW)] {
+            cameraLog.fault("LiveViewExposurePreview after stop: \(preview.value, privacy: .public) writable=\(preview.writable, privacy: .public)")
+        }
     }
 
     /// Poll DeviceReady for up to 1.5 s while it answers DeviceBusy.
@@ -832,10 +848,7 @@ final class UsbNikonCamera: UsbPtpCameraBase {
         }
         let propId16 = UInt16(truncatingIfNeeded: param1)
         cameraLog.fault("DEVICEPROPCHANGED 0x\(String(propId16, radix:16), privacy: .public) (\(source, privacy: .public))")
-        if let prop = discoverSingleProperty(propId16) {
-            discoveredProperties[UInt32(propId16)] = prop
-            onPropertiesDiscovered?([UInt32(propId16): prop])
-        }
+        refreshProperty(propId16)
     }
 
     // MARK: - Recording media
@@ -891,10 +904,16 @@ final class UsbNikonCamera: UsbPtpCameraBase {
     override func performPropertySet(_ pending: PendingSet) {
         let code = sendStandardSetPropVal(propId: pending.propId, value: pending.value, dataType: pending.dataType) ?? 0
         cameraLog.fault("setProperty 0x\(String(pending.propId, radix:16), privacy: .public) = \(pending.value, privacy: .public) → 0x\(String(code, radix:16), privacy: .public)")
-        if code == PTP_RSP_OK, let updated = discoverSingleProperty(UInt16(pending.propId & 0xFFFF)) {
-            discoveredProperties[pending.propId] = updated
-            onPropertiesDiscovered?([pending.propId: updated])
-        }
+        // Read back after a refusal too, so the menu and the HUD show the
+        // camera's value and not a stale one. 0 means the transfer failed.
+        if code != 0 { refreshProperty(UInt16(pending.propId & 0xFFFF)) }
+    }
+
+    /// Read a property from the camera and publish it.
+    private func refreshProperty(_ propId: UInt16) {
+        guard let updated = discoverSingleProperty(propId) else { return }
+        discoveredProperties[UInt32(propId)] = updated
+        onPropertiesDiscovered?([UInt32(propId): updated])
     }
 
     // MARK: - Autofocus

@@ -1678,7 +1678,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let valueStr = camera.formattedValue(forPropertyId: propId)
                 ?? formatExtPropValue(prop, vendor: vendor)
             let item = NSMenuItem(title: "  \(displayName): \(valueStr)", action: nil, keyEquivalent: "")
-            item.submenu = buildExtPropSubmenu(prop, propId: propId, camera: camera, vendor: vendor, parentItem: item)
+            if camera.needsLiveView(toChange: propId) {
+                item.title += " (open the preview to change)"
+                item.isEnabled = false
+            } else {
+                item.submenu = buildExtPropSubmenu(prop, propId: propId, camera: camera, vendor: vendor, parentItem: item)
+            }
             menu.addItem(item)
         }
 
