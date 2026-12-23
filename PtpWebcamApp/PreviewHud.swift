@@ -583,6 +583,35 @@ extension PreviewHud {
     }
 }
 
+// MARK: - Chip label
+
+/// The small label at the start of every chip (e.g. "ISO", "WB").
+struct ChipLabel: View {
+    let text: String
+    var height: CGFloat = 18
+
+    /// Space between the label and the value, the same in every chip.
+    static let gap: CGFloat = 5
+    /// Label and value are both centred in the chip, but the label's font is
+    /// smaller (caption, callout), so its baseline would sit 1 pt higher.
+    private static let baselineShift: CGFloat = 1
+
+    var body: some View {
+        Text(text)
+            .font(.caption.bold().monospacedDigit())
+            .foregroundStyle(.primary)
+            .opacity(0.6)
+            // Keep the label at its intrinsic width even when the chip
+            // group HStack is squeezed (which would otherwise truncate it
+            // to an ellipsis, since the wheel has an explicit
+            // `.frame(width:)` and SwiftUI compresses unconstrained
+            // siblings first).
+            .fixedSize(horizontal: true, vertical: false)
+            .offset(y: Self.baselineShift)
+            .frame(height: height)
+    }
+}
+
 // MARK: - ChipPill
 
 /// An on/off button inside an open chip, for a switch that belongs to its value.
@@ -643,7 +672,7 @@ struct ChipPill: View {
             && !(prop.enumValues!.isEmpty)
         let interactive = canChangeValue || toggle != nil
 
-        HStack(spacing: 3) {
+        HStack(spacing: ChipLabel.gap) {
             labelSegment(isExpanded: isExpanded, interactive: interactive)
             if isExpanded, let toggle { toggleButton(toggle) }
             // The wheel renders at every render — collapsed just
@@ -653,7 +682,7 @@ struct ChipPill: View {
             // the label's position or material rendering).
             if let closedText, !isExpanded {
                 Text(closedText)
-                    .font(.callout.bold())
+                    .font(.callout.monospacedDigit().bold())
                     .foregroundStyle(.primary)
                     .fixedSize()
                     .frame(height: chipHeight)
@@ -756,18 +785,7 @@ struct ChipPill: View {
             guard interactive else { return }
             expandedPropId = isExpanded ? nil : propId
         } label: {
-            Text(label)
-                .font(.caption.bold().monospacedDigit())
-                .foregroundStyle(.primary)
-                .opacity(0.6)
-                // `.fixedSize(horizontal:)` keeps the label at its
-                // intrinsic width even when the chip group HStack
-                // is squeezed (which would otherwise truncate the
-                // label to an ellipsis, since the wheel has an
-                // explicit `.frame(width:)` and SwiftUI compresses
-                // unconstrained siblings first).
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(height: chipHeight)
+            ChipLabel(text: label, height: chipHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -777,7 +795,7 @@ struct ChipPill: View {
     private func toggleButton(_ toggle: ChipToggle) -> some View {
         Button(action: toggle.action) {
             Text(toggle.title)
-                .font(.caption.bold())
+                .font(.callout.bold())
                 .foregroundStyle(toggle.isOn ? Color.white : Color.primary)
                 .fixedSize()
                 .padding(.horizontal, 6)
@@ -923,9 +941,9 @@ struct ChipPill: View {
     /// Compute the wheel's layout metrics. Each value's slot is
     /// sized to its natural rendered width (with a small visual
     /// padding); cumulative centres are derived from the running
-    /// total. Viewport width is just the current value's slot when
-    /// collapsed, or the span from prev's slot through next's
-    /// slot when expanded — so a long value in the middle of a
+    /// total. Viewport width is just the current value's text when
+    /// collapsed, or the span from prev's text through next's
+    /// text when expanded — so a long value in the middle of a
     /// list of short ones doesn't bloat every neighbouring slot.
     private func computeWheelMetrics(for values: [NSNumber],
                                      currentIdx: Int,
@@ -934,12 +952,11 @@ struct ChipPill: View {
         let font = NSFont.monospacedDigitSystemFont(ofSize: pointSize, weight: .bold)
         let slotPadding: CGFloat = 4  // small inset around the text in a slot
         let spacing = Self.wheelSlotSpacing
-        // Natural width per value.
-        let widths: [CGFloat] = values.map { v in
-            let str = format(v)
-            let w = (str as NSString).size(withAttributes: [.font: font]).width
-            return max(20, ceil(w) + slotPadding)
+        // Natural width per value, and its slot (easier to click).
+        let textWidths: [CGFloat] = values.map { v in
+            ceil((format(v) as NSString).size(withAttributes: [.font: font]).width)
         }
+        let widths = textWidths.map { max(20, $0 + slotPadding) }
         // Cumulative centres: each slot sits adjacent to the
         // previous one with `spacing` between centres-of-edges.
         var centers: [CGFloat] = []
@@ -950,22 +967,13 @@ struct ChipPill: View {
             x += w / 2 + spacing
             _ = i
         }
-        // Viewport width: collapsed = current slot's width;
-        // expanded = span across centre + immediate neighbours.
-        let cur = widths[currentIdx]
-        let viewportWidth: CGFloat = {
-            if !isExpanded { return cur }
-            var w = cur
-            if currentIdx > 0 {
-                w += spacing + widths[currentIdx - 1]
-            }
-            if currentIdx < values.count - 1 {
-                w += spacing + widths[currentIdx + 1]
-            }
-            return w
-        }()
+        // The viewport runs from the first visible text to the last one,
+        // without the padding of their slots. That way the gap to the label
+        // and the margin on the right are the same for every value.
         let first = isExpanded ? max(currentIdx - 1, 0) : currentIdx
-        let viewportStart = centers[first] - widths[first] / 2
+        let last = isExpanded ? min(currentIdx + 1, values.count - 1) : currentIdx
+        let viewportStart = centers[first] - textWidths[first] / 2
+        let viewportWidth = centers[last] + textWidths[last] / 2 - viewportStart
         return WheelMetrics(widths: widths, centers: centers,
                             viewportWidth: viewportWidth, viewportStart: viewportStart)
     }
@@ -1036,7 +1044,7 @@ private struct TuneChip: View {
                 TuneGridStrip(camera: camera, propId: propId, prop: prop,
                               rangeMax: rMax)
             } else {
-                HStack(spacing: 4) {
+                HStack(spacing: ChipLabel.gap) {
                     labelSegment(isExpanded: isExpanded)
                     content(isExpanded: isExpanded)
                 }
@@ -1107,12 +1115,7 @@ private struct TuneChip: View {
         Button {
             expandedPropId = isExpanded ? nil : propId
         } label: {
-            Text(label)
-                .font(.caption.bold().monospacedDigit())
-                .foregroundStyle(.primary)
-                .opacity(0.6)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(height: chipHeight)
+            ChipLabel(text: label, height: chipHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1470,12 +1473,8 @@ struct ColorTemperatureChip: View {
                     onSelect: onSelect
                 )
             } else {
-                HStack(spacing: 3) {
-                    Text(label)
-                        .font(.caption.bold().monospacedDigit())
-                        .foregroundStyle(.primary).opacity(0.6)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(height: chipHeight)
+                HStack(spacing: ChipLabel.gap) {
+                    ChipLabel(text: label, height: chipHeight)
                     Text("\(prop.value.intValue)K")
                         .font(.callout.monospacedDigit().bold())
                         .foregroundStyle(.primary)

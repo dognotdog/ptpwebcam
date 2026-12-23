@@ -115,11 +115,8 @@ private struct UvcSliderChip: View {
         let isExpanded = expandedPropId == propId
         VStack(spacing: 4) {
             if isExpanded, edge == .bottom { slider }
-            HStack(spacing: 3) {
-                Text(label)
-                    .font(.caption.bold().monospacedDigit())
-                    .foregroundStyle(.primary)
-                    .opacity(0.6)
+            HStack(spacing: ChipLabel.gap) {
+                ChipLabel(text: label, height: chipHeight)
                 Text(camera.format(displayedValue, for: control))
                     .font(.callout.monospacedDigit().bold())
                     .foregroundStyle(.primary)
