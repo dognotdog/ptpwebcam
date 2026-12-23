@@ -473,7 +473,7 @@ struct PreviewHud: View {
                                     cam.postSet(propertyId: autoIso.propertyId, value: isOn ? 0 : 1)
                                 }
                                 : nil,
-                             closedText: isOn ? "Auto" : nil,
+                             closedText: cam.autoIsoText,
                              currentIsSelectable: isOn,
                              expandedPropId: $expandedPropId)
                         .help(isOn ? "Auto ISO is on: the camera picks the ISO itself." : "")

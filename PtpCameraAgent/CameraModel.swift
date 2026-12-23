@@ -200,6 +200,18 @@ extension ExtCamera {
 
     var isAutoIsoOn: Bool { autoIsoProperty?.value.boolValue ?? false }
 
+    /// What to show as the ISO while Auto ISO is on: "Auto 2000" with the ISO
+    /// the camera picked (ISOControlSensitivity, 0xD0B5), or "Auto" if it
+    /// isn't known; nil while Auto ISO is off. The D800 has no 0xD0B5. Camera
+    /// events are only polled while live view runs, so without it the number
+    /// would be out of date.
+    var autoIsoText: String? {
+        guard isAutoIsoOn else { return nil }
+        guard properties[0xD1A2]?.value.boolValue == true,
+              let picked = properties[0xD0B5]?.value.uint32Value, picked != 0 else { return "Auto" }
+        return "Auto \(picked)"
+    }
+
     /// True if this property can't be changed until live view runs: the D800
     /// refuses LiveViewExposurePreview (0xD1A5) while LiveViewStatus
     /// (0xD1A2) is 0.
@@ -244,6 +256,8 @@ extension ExtCamera {
     ///    Sony 0xD20F) and show its value instead of the static
     ///    "Color Temperature" enum name. The user actually wants to know
     ///    *what* color temperature, not just that it's in Color Temp mode.
+    ///  • ISO on a Nikon with Auto ISO on → `autoIsoText`, because the
+    ///    camera isn't using the manual ISO.
     ///
     /// Falls back to `formatExtPropRaw(value, propId:, vendor:)` for every
     /// other case, so any property without a composite rule renders the
@@ -264,6 +278,10 @@ extension ExtCamera {
             // formatter will produce "Color Temperature" which is at
             // least truthful even if not maximally informative.
         }
+
+        // ISO → "Auto" and the ISO the camera picked.
+        if propId == 0x500F, let autoIsoText { return autoIsoText }
+
         return formatExtPropRaw(prop.value, propId: propId, vendor: vendor)
     }
 
