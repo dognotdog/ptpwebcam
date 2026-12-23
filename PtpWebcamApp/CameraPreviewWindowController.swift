@@ -90,15 +90,28 @@ private class PreviewView: NSView {
 private let previewLogger = Logger(subsystem: "org.ptpwebcam.PtpWebcamApp", category: "CameraPreview")
 private func log(_ msg: String) { previewLogger.fault("\(msg, privacy: .public)") }
 
+/// Icon of a UVC camera: a webcam in the style of the silhouette that stands for PTP cameras.
+/// A template image, drawn in `ptpwebcam_uvc.svg`.
+let uvcCameraIcon: NSImage = {
+    guard let path = Bundle.main.path(forResource: "ptpwebcam_uvc_1100", ofType: "png"),
+          let image = NSImage(contentsOfFile: path) else { return NSImage() }
+    image.isTemplate = true
+    return image
+}()
+
 /// Identifies a UVC camera, whose video comes from macOS rather than from our
 /// extension. Its `AVCaptureDevice.uniqueID` is a hex number made of the USB
 /// location (upper 32 bits), vendor ID and product ID (16 bits each).
 struct UvcCaptureId: Hashable {
     let value: UInt64
 
+    init(value: UInt64) {
+        self.value = value
+    }
+
     init?(hex: String) {
         guard let value = UInt64(hex, radix: 16) else { return nil }
-        self.value = value
+        self.init(value: value)
     }
 
     init?(device: AVCaptureDevice) {
@@ -216,7 +229,7 @@ private struct PreviewHudContainer: View {
                 visible: viewModel.visible,
                 cameraName: viewModel.cameraName)
             if !isConnected {
-                CameraDisconnectedOverlay()
+                CameraDisconnectedOverlay(isUvc: viewModel.uvcId != nil)
             }
         }
     }
@@ -233,6 +246,9 @@ private struct PreviewHudContainer: View {
 /// runs automatically when the camera reappears, so they don't
 /// need to do anything else.
 private struct CameraDisconnectedOverlay: View {
+    /// Shows the webcam icon instead of the silhouette.
+    let isUvc: Bool
+
     var body: some View {
         VStack(spacing: 14) {
             ZStack {
@@ -245,7 +261,7 @@ private struct CameraDisconnectedOverlay: View {
                 // template-rendered silhouette invisible on the
                 // black backdrop. Lock to an explicit light tint
                 // so the icon reads regardless of OS appearance.
-                Image(nsImage: Self.menuBarStyleIcon)
+                Image(nsImage: isUvc ? uvcCameraIcon : Self.menuBarStyleIcon)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()

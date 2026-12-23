@@ -421,12 +421,23 @@ extension Notification.Name {
     static let mainWindowNaturalHeightChanged = Notification.Name("org.ptpwebcam.mainWindowNaturalHeightChanged")
 }
 
+private extension UvcCameraMonitor {
+    /// The main window's monitor. It finds UVC cameras through USB, so it needs
+    /// no AVFoundation device discovery (see the note at the top of this file).
+    static let mainWindow: UvcCameraMonitor = {
+        let monitor = UvcCameraMonitor()
+        monitor.start()
+        return monitor
+    }()
+}
+
 struct MainWindowView: View {
     @StateObject private var store = SubscriptionStore()
     @ObservedObject private var menuBarVisibility = MenuBarVisibilityObserver.shared
     @ObservedObject private var serviceHealth = ServiceHealthObserver.shared
     @ObservedObject private var cameraStore = CameraPropertyStore.shared
     @ObservedObject private var streamingState = StreamingStateObserver.shared
+    @ObservedObject private var uvcMonitor = UvcCameraMonitor.mainWindow
 
     /// True when the user holds any active subscription. Used by
     /// `productRow` to pick the right call-to-action label — "Switch"
@@ -599,6 +610,12 @@ struct MainWindowView: View {
         cameraStore.cameras.values.sorted { $0.name < $1.name }
     }
 
+    /// UVC cameras, listed after the PTP ones. macOS provides their
+    /// video, so the extension doesn't publish them.
+    private var sortedUvcCameras: [UvcCamera] {
+        uvcMonitor.cameras.sorted { ($0.name, $0.captureId) < ($1.name, $1.captureId) }
+    }
+
     /// Flow layout of one chip per connected camera, or a single
     /// dashed-outline placeholder chip when no camera is present.
     /// The heading was removed: the chip row reads as its own
@@ -619,11 +636,14 @@ struct MainWindowView: View {
         // against the actual window width rather than against
         // the row's own width.
         WrappingHStack(spacing: 8) {
-            if sortedCameras.isEmpty {
+            if sortedCameras.isEmpty && sortedUvcCameras.isEmpty {
                 emptyCameraChip
             } else {
                 ForEach(sortedCameras, id: \.cameraId) { camera in
                     cameraChip(for: camera)
+                }
+                ForEach(sortedUvcCameras, id: \.captureId) { camera in
+                    uvcCameraChip(for: camera)
                 }
             }
         }
@@ -832,18 +852,38 @@ struct MainWindowView: View {
     /// single-form chip — extracted unchanged so the unclaimed
     /// path can substitute its placeholder-style version.
     private func claimedCameraChip(for camera: ExtCamera) -> some View {
-        let support   = supportStatus(for: camera)
+        previewChip(name: camera.name,
+                    icon: Image(nsImage: Self.menuBarStyleIcon),
+                    support: supportStatus(for: camera),
+                    readiness: readinessState(for: camera)) {
+            (NSApp.delegate as? AppDelegate)?.openPreview(cameraName: camera.name)
+        }
+    }
+
+    /// The same card for a UVC camera, with a webcam icon. It has no readiness dot, because
+    /// the streaming state comes from the extension, which doesn't
+    /// handle UVC cameras.
+    private func uvcCameraChip(for camera: UvcCamera) -> some View {
+        previewChip(name: camera.name, icon: Image(nsImage: uvcCameraIcon), support: .supported, readiness: nil) {
+            (NSApp.delegate as? AppDelegate)?.openPreview(
+                cameraName: camera.name,
+                uvcId: UvcCaptureId(value: camera.captureId))
+        }
+    }
+
+    private func previewChip(name: String,
+                             icon: Image,
+                             support: CameraSupportStatus,
+                             readiness: CameraReadinessState?,
+                             open: @escaping () -> Void) -> some View {
         let qualifier = support.qualifierText
-        let readiness = readinessState(for: camera)
         // Whole tile is a button so the click target spans the
         // entire 80 × 80 square. `.plain` style strips the
         // default rectangular bezel — the rounded-material
         // background below is the visual affordance, and the
         // tile would look wrong sitting inside an extra macOS
         // push-button frame.
-        return Button {
-            (NSApp.delegate as? AppDelegate)?.openPreview(cameraName: camera.name)
-        } label: {
+        return Button(action: open) {
             // ZStack so we can layer a top-leading readiness
             // dot over the icon+text VStack without re-flowing
             // the text block's geometry.
@@ -854,7 +894,7 @@ struct MainWindowView: View {
                     // `.scaledToFit()` is mandatory — without
                     // it the silhouette stretches to fill the
                     // frame and reads as distorted.
-                    Image(nsImage: Self.menuBarStyleIcon)
+                    icon
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
@@ -882,7 +922,7 @@ struct MainWindowView: View {
                     Group {
                         if let qualifier {
                             VStack(spacing: 0) {
-                                Text(camera.name)
+                                Text(name)
                                     .font(.caption)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
@@ -892,7 +932,7 @@ struct MainWindowView: View {
                                     .lineLimit(1)
                             }
                         } else {
-                            Text(camera.name)
+                            Text(name)
                                 .font(.caption)
                                 .lineLimit(2)
                                 .truncationMode(.tail)
@@ -924,9 +964,11 @@ struct MainWindowView: View {
                 // `accessibilityValue` below — leaving the dot
                 // visible to VoiceOver would double-announce
                 // "Recording" on every focus tick.
-                readinessIndicator(readiness)
-                    .padding(2)
-                    .accessibilityHidden(true)
+                if let readiness {
+                    readinessIndicator(readiness)
+                        .padding(2)
+                        .accessibilityHidden(true)
+                }
             }
             .padding(6)
             // 80 × 80 outer square. Sets both width and height
@@ -953,7 +995,7 @@ struct MainWindowView: View {
         // ("Nikon Z8, experimental, recording, button, opens
         // live preview window").
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(camera.name)
+        .accessibilityLabel(name)
         .accessibilityValue(accessibilityValue(support: support, readiness: readiness))
         .accessibilityHint("Opens live preview window")
         .accessibilityAddTraits(.isButton)
@@ -989,7 +1031,7 @@ struct MainWindowView: View {
     /// Empty parts are dropped so the final string is naturally
     /// readable rather than including hollow commas.
     private func accessibilityValue(support: CameraSupportStatus,
-                                     readiness: CameraReadinessState) -> String {
+                                     readiness: CameraReadinessState?) -> String {
         var parts: [String] = []
         // Support tier first — the qualifier reads more
         // naturally before the dynamic state ("experimental,
@@ -1003,6 +1045,7 @@ struct MainWindowView: View {
         case .streaming: parts.append("recording")
         case .ready:     parts.append("ready")
         case .detected:  parts.append("connected, not ready to stream")
+        case nil:        break
         }
         return parts.joined(separator: ", ")
     }

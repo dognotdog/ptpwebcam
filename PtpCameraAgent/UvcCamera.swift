@@ -325,9 +325,9 @@ final class UvcCamera: ObservableObject {
 }
 
 /// Finds UVC cameras as they come and go. Used on the main thread only.
-final class UvcCameraMonitor {
+final class UvcCameraMonitor: ObservableObject {
     /// Connected cameras that have at least one readable control. Main thread only.
-    private(set) var cameras: [UvcCamera] = []
+    @Published private(set) var cameras: [UvcCamera] = []
     /// Called on the main queue when `cameras` changed.
     var onChange: (() -> Void)?
 
