@@ -192,6 +192,14 @@ extension ExtCamera {
         return nil
     }
 
+    /// Nikon's Auto ISO switch (0xD054), separate from the ISO value; nil on
+    /// other cameras. While it is on, the camera picks the ISO itself.
+    var autoIsoProperty: ExtCameraProperty? {
+        vendor == .nikon ? properties[0xD054] : nil
+    }
+
+    var isAutoIsoOn: Bool { autoIsoProperty?.value.boolValue ?? false }
+
     /// True if this property can't be changed until live view runs: the D800
     /// refuses LiveViewExposurePreview (0xD1A5) while LiveViewStatus
     /// (0xD1A2) is 0.

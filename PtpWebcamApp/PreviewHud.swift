@@ -149,6 +149,8 @@ struct PreviewHud: View {
     /// vary by mode — Daylight Tune 0xD01A, Color Temp Tune 0xD150,
     /// Sony G-M 0xD210, etc.) that don't map to the semantic enum.
     @State private var expandedPropId: UInt32? = nil
+    /// An ISO waiting to be sent after Auto ISO was turned off (`setIso`).
+    @State private var pendingIso: DispatchWorkItem?
 
     /// Insets that position the chip rows and the camera-name
     /// label inside the borderless preview window.
@@ -459,6 +461,22 @@ struct PreviewHud: View {
                              prop: prop,
                              style: style,
                              expandedPropId: $expandedPropId)
+                } else if propId == cam.propertyId(for: .iso), let autoIso = cam.autoIsoProperty {
+                    let isOn = cam.isAutoIsoOn
+                    ChipPill(label: item.label,
+                             propId: propId,
+                             prop: prop,
+                             format: { formatExtPropRaw($0, propId: propId, vendor: cam.vendor) },
+                             onSelect: { setIso($0.uint32Value, propId: propId, on: cam) },
+                             toggle: autoIso.writable
+                                ? ChipToggle(title: "Auto", isOn: isOn) {
+                                    cam.postSet(propertyId: autoIso.propertyId, value: isOn ? 0 : 1)
+                                }
+                                : nil,
+                             closedText: isOn ? "Auto" : nil,
+                             currentIsSelectable: isOn,
+                             expandedPropId: $expandedPropId)
+                        .help(isOn ? "Auto ISO is on: the camera picks the ISO itself." : "")
                 } else {
                     ChipPill(label: item.label,
                              propId: propId,
@@ -547,7 +565,32 @@ struct PreviewHud: View {
     }
 }
 
+extension PreviewHud {
+    /// Sets the ISO, and turns Auto ISO off first if it is on. The camera's
+    /// command slot holds one command at a time, so the ISO follows after a
+    /// short delay and doesn't overwrite the first command.
+    private func setIso(_ value: UInt32, propId: UInt32, on cam: ExtCamera) {
+        pendingIso?.cancel()
+        pendingIso = nil
+        guard cam.isAutoIsoOn, let autoIso = cam.autoIsoProperty else {
+            cam.postSet(propertyId: propId, value: value)
+            return
+        }
+        cam.postSet(propertyId: autoIso.propertyId, value: 0)
+        let work = DispatchWorkItem { cam.postSet(propertyId: propId, value: value) }
+        pendingIso = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+}
+
 // MARK: - ChipPill
+
+/// An on/off button inside an open chip, for a switch that belongs to its value.
+struct ChipToggle {
+    let title: String
+    let isOn: Bool
+    let action: () -> Void
+}
 
 struct ChipPill: View {
     /// Short label drawn in the static left-hand region of the
@@ -561,6 +604,12 @@ struct ChipPill: View {
     let prop: ExtCameraProperty
     let format: (NSNumber) -> String
     let onSelect: (NSNumber) -> Void
+    var toggle: ChipToggle? = nil
+    /// Shown instead of the value while the chip is closed.
+    var closedText: String? = nil
+    /// Clicking the current value in the open chip selects it, instead of
+    /// closing the chip. For when another setting overrides the value.
+    var currentIsSelectable = false
     /// The PreviewHud-wide "which chip is open" state. Each pill
     /// matches against its own `propId`; tapping to expand sets it,
     /// tapping again or hovering out clears it.
@@ -589,18 +638,28 @@ struct ChipPill: View {
 
     var body: some View {
         let isExpanded = (expandedPropId == propId)
-        let interactive = prop.writable
+        let canChangeValue = prop.writable
             && prop.enumValues != nil
             && !(prop.enumValues!.isEmpty)
+        let interactive = canChangeValue || toggle != nil
 
         HStack(spacing: 3) {
             labelSegment(isExpanded: isExpanded, interactive: interactive)
+            if isExpanded, let toggle { toggleButton(toggle) }
             // The wheel renders at every render — collapsed just
             // narrows its viewport to a single slot. Doing it this
             // way keeps the label segment's identity stable across
             // expansion (no view tree restructuring → no glitch in
             // the label's position or material rendering).
-            valueWheel(isExpanded: isExpanded, interactive: interactive)
+            if let closedText, !isExpanded {
+                Text(closedText)
+                    .font(.callout.bold())
+                    .foregroundStyle(.primary)
+                    .fixedSize()
+                    .frame(height: chipHeight)
+            } else {
+                valueWheel(isExpanded: isExpanded && canChangeValue, interactive: interactive)
+            }
         }
         // Disable hit-testing on the inner content while collapsed.
         // SwiftUI Buttons (even .buttonStyle(.plain) ones) flash a
@@ -715,6 +774,21 @@ struct ChipPill: View {
         .disabled(!interactive)
     }
 
+    private func toggleButton(_ toggle: ChipToggle) -> some View {
+        Button(action: toggle.action) {
+            Text(toggle.title)
+                .font(.caption.bold())
+                .foregroundStyle(toggle.isOn ? Color.white : Color.primary)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .frame(height: chipHeight - 2)
+                .background(toggle.isOn ? Color.accentColor : Color.primary.opacity(0.15), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(toggle.isOn ? .isSelected : [])
+    }
+
     // MARK: Wheel
 
     /// Per-value layout metrics for the wheel. Each value gets its
@@ -819,7 +893,11 @@ struct ChipPill: View {
         return Button {
             if absDx == 0 {
                 guard interactive else { return }
-                expandedPropId = isExpanded ? nil : propId
+                if isExpanded && currentIsSelectable {
+                    onSelect(value)
+                } else {
+                    expandedPropId = isExpanded ? nil : propId
+                }
             } else {
                 onSelect(value)
             }
