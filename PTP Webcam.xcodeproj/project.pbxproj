@@ -157,6 +157,9 @@
 		FF005555000000000000FF07 /* PreviewHud.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF005555000000000000FF00 /* PreviewHud.swift */; };
 		FF006666000000000000FF08 /* WbTune1DBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF006666000000000000FF00 /* WbTune1DBarView.swift */; };
 		FF007777000000000000FF09 /* PlanckianLocusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF007777000000000000FF00 /* PlanckianLocusView.swift */; };
+		FF008888000000000001FF01 /* UvcCamera.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF008888000000000001FF00 /* UvcCamera.swift */; };
+		FF008888000000000002FF01 /* UvcCameraMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF008888000000000002FF00 /* UvcCameraMenu.swift */; };
+		FF008888000000000003FF01 /* UvcControlInterface.m in Sources */ = {isa = PBXBuildFile; fileRef = FF008888000000000003FF00 /* UvcControlInterface.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -541,6 +544,10 @@
 		FF005555000000000000FF00 /* PreviewHud.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PreviewHud.swift; path = PtpWebcamApp/PreviewHud.swift; sourceTree = SOURCE_ROOT; };
 		FF006666000000000000FF00 /* WbTune1DBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WbTune1DBarView.swift; sourceTree = "<group>"; };
 		FF007777000000000000FF00 /* PlanckianLocusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanckianLocusView.swift; sourceTree = "<group>"; };
+		FF008888000000000001FF00 /* UvcCamera.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UvcCamera.swift; sourceTree = "<group>"; };
+		FF008888000000000002FF00 /* UvcCameraMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UvcCameraMenu.swift; sourceTree = "<group>"; };
+		FF008888000000000003FF00 /* UvcControlInterface.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = UvcControlInterface.m; sourceTree = "<group>"; };
+		FF008888000000000004FF00 /* UvcControlInterface.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = UvcControlInterface.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -729,6 +736,10 @@
 				FF003333000000000000FF00 /* CameraModel.swift */,
 				FF006666000000000000FF00 /* WbTune1DBarView.swift */,
 				FF007777000000000000FF00 /* PlanckianLocusView.swift */,
+				FF008888000000000001FF00 /* UvcCamera.swift */,
+				FF008888000000000002FF00 /* UvcCameraMenu.swift */,
+				FF008888000000000003FF00 /* UvcControlInterface.m */,
+				FF008888000000000004FF00 /* UvcControlInterface.h */,
 				DA1B26A22B1BC1A30075AAAB /* Assets.xcassets */,
 				DA1B26A42B1BC1A30075AAAB /* MainMenu.xib */,
 				DA1B26A72B1BC1A30075AAAB /* PtpCameraAgent.entitlements */,
@@ -1593,6 +1604,9 @@
 				FF003333000000000000FF05 /* CameraModel.swift in Sources */,
 				FF006666000000000000FF08 /* WbTune1DBarView.swift in Sources */,
 				FF007777000000000000FF09 /* PlanckianLocusView.swift in Sources */,
+				FF008888000000000001FF01 /* UvcCamera.swift in Sources */,
+				FF008888000000000002FF01 /* UvcCameraMenu.swift in Sources */,
+				FF008888000000000003FF01 /* UvcControlInterface.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -2073,6 +2087,7 @@
 				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "PtpCameraAgent/PtpCameraAgent-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
 			};
@@ -2112,6 +2127,7 @@
 				PRODUCT_NAME = PtpWebcamAgent;
 				SKIP_INSTALL = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "PtpCameraAgent/PtpCameraAgent-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;

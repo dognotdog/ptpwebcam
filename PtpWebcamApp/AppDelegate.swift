@@ -184,7 +184,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 			case "preview":
 				guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
 					  let name = components.queryItems?.first(where: { $0.name == "name" })?.value else { continue }
-				openPreview(cameraName: name)
+				// The agent adds the ID for a UVC camera.
+				let uvcId = components.queryItems?.first(where: { $0.name == "uvc" })?.value.flatMap(UvcCaptureId.init(hex:))
+				openPreview(cameraName: name, uvcId: uvcId)
 			case "about":
 				// Lets the agent (a separate process) ask us to show the main
 				// window without needing an XPC channel. `NSWorkspace.open`
@@ -200,18 +202,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, OSSystemExtensionRequestDele
 /// Open (or front) a live preview window for `cameraName`.
 /// Internal access so SwiftUI views (e.g. the MainWindowView
 /// camera chips) can invoke the same code path the URL handler
-/// and File-menu submenu use.
-func openPreview(cameraName: String) {
-		if let existing = previewWindows[cameraName] {
+/// and File-menu submenu use. `uvcId` is set for a UVC camera.
+func openPreview(cameraName: String, uvcId: UvcCaptureId? = nil) {
+		let windowKey = uvcId.map { "uvc:\($0.value)" } ?? cameraName
+		if let existing = previewWindows[windowKey] {
 			existing.showWindow(nil)
 			existing.window?.makeKeyAndOrderFront(nil)
 			NSApp.activate(ignoringOtherApps: true)
 			return
 		}
-		let controller = CameraPreviewWindowController(cameraName: cameraName)
+		let controller = CameraPreviewWindowController(cameraName: cameraName, uvcId: uvcId)
 		controller.onClose = { [weak self] in
 			guard let self = self else { return }
-			self.previewWindows.removeValue(forKey: cameraName)
+			self.previewWindows.removeValue(forKey: windowKey)
 			// Closing the preview is the moment of least friction: the user is
 			// already shifting attention. Show the subscription window now,
 			// but only when (a) the user has no active subscription and (b)
@@ -219,7 +222,7 @@ func openPreview(cameraName: String) {
 			// becomes spam and the user starts dismissing it reflexively.
 			self.maybeShowSubscriptionReminderAfterPreviewClose()
 		}
-		previewWindows[cameraName] = controller
+		previewWindows[windowKey] = controller
 		controller.showWindow(nil)
 		NSApp.activate(ignoringOtherApps: true)
 	}
@@ -684,6 +687,9 @@ func openPreview(cameraName: String) {
 	/// the menu shows the right state immediately after a
 	/// hotplug without waiting for the next open.
 	private var previewMenuCamerasSubscription: AnyCancellable?
+	/// UVC cameras for the submenu, looked up when it opens. macOS presents
+	/// them itself, so they aren't in `CameraPropertyStore`.
+	private var previewUvcCameras: [(name: String, id: UvcCaptureId)] = []
 
 	private func installPreviewVideoMenu() {
 		guard let mainMenu = NSApp.mainMenu,
@@ -740,7 +746,7 @@ func openPreview(cameraName: String) {
 		let cameras = CameraPropertyStore.shared.cameras.values
 			.filter { !$0.properties.isEmpty }
 			.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-		if cameras.isEmpty {
+		if cameras.isEmpty && previewUvcCameras.isEmpty {
 			let empty = NSMenuItem(
 				title: NSLocalizedString("No cameras available",
 				                         comment: "Empty state for Preview Video submenu"),
@@ -772,6 +778,28 @@ func openPreview(cameraName: String) {
 			mi.representedObject = cam.name
 			submenu.addItem(mi)
 		}
+		for (index, cam) in previewUvcCameras.enumerated() {
+			let mi = NSMenuItem(title: cam.name,
+			                    action: #selector(previewUvcVideoClicked(_:)),
+			                    keyEquivalent: "")
+			mi.target = self
+			mi.tag = index
+			submenu.addItem(mi)
+		}
+	}
+
+	private func connectedUvcCameras() -> [(name: String, id: UvcCaptureId)] {
+		var deviceTypes: [AVCaptureDevice.DeviceType] = [.externalUnknown]
+		if #available(macOS 14.0, *) { deviceTypes.append(.external) }
+		return AVCaptureDevice.DiscoverySession(deviceTypes: deviceTypes, mediaType: .video, position: .unspecified)
+			.devices
+			.compactMap { device in UvcCaptureId(device: device).map { (device.localizedName, $0) } }
+	}
+
+	@objc private func previewUvcVideoClicked(_ sender: NSMenuItem) {
+		guard previewUvcCameras.indices.contains(sender.tag) else { return }
+		let camera = previewUvcCameras[sender.tag]
+		openPreview(cameraName: camera.name, uvcId: camera.id)
 	}
 
 	@objc private func previewVideoClicked(_ sender: NSMenuItem) {
@@ -1270,6 +1298,7 @@ extension AppDelegate: NSMenuDelegate {
 			// but a synchronous rebuild here guarantees the menu
 			// items match the current store state at the exact
 			// moment of opening (no chance of a missed publish).
+			previewUvcCameras = connectedUvcCameras()
 			rebuildPreviewSubmenu()
 		}
 	}

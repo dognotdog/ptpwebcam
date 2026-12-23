@@ -9,6 +9,9 @@ import ImageIO
 // into the extension; the agent only renders the menu off Darwin-notify
 // state. The legacy `PtpCamera*.swift` files were removed and every
 // reference to ICDeviceBrowser / PtpCamera in this file deleted.
+//
+// UVC cameras are the exception: macOS provides their video itself, so the
+// extension isn't involved and the agent sends their controls (UvcCamera.swift).
 @main
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
@@ -52,6 +55,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var extensionConnections: [NSXPCConnection] = []
     private var darwinSlotTokens: [Int32] = []
+
+    private let uvcMonitor = UvcCameraMonitor()
+    private var uvcMenus: [UvcCameraMenu] = []
 
     // Keeps slider/grid action holders alive for the lifetime of the current menu.
     private var menuActionHolders: [AnyObject] = []
@@ -357,6 +363,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusItem.button?.title = "PTP"
         }
         rebuildMenu()
+
+        uvcMonitor.onChange = { [weak self] in self?.uvcCamerasChanged() }
+        uvcMonitor.start()
 
         // Register the publication slot for menu-bar item visibility (one
         // bool packed into the low byte of a uint64 — the slot model gives
@@ -1362,7 +1371,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
 
-        if extCameras.isEmpty {
+        if extCameras.isEmpty && uvcMenus.isEmpty {
             let item = NSMenuItem(title: "No Cameras Connected", action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
@@ -1370,6 +1379,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         for camera in extCameras.values {
             addExtCameraMenu(camera, to: menu)
+        }
+
+        if !uvcMenus.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            for uvcMenu in uvcMenus {
+                // The items outlive the menu they are in, so take them out of the previous one.
+                uvcMenu.item.menu?.removeItem(uvcMenu.item)
+                menu.addItem(uvcMenu.item)
+            }
         }
 
         // Always-available "About" entry — surfaces the main app window
@@ -1384,6 +1402,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(aboutItem)
 
         statusItem.menu = menu
+    }
+
+    private func uvcCamerasChanged() {
+        let cameras = uvcMonitor.cameras
+        uvcMenus = cameras.map { camera in
+            if let existing = uvcMenus.first(where: { $0.camera === camera }) { return existing }
+            let isNameShared = cameras.filter { $0.name == camera.name }.count > 1
+            let title = isNameShared ? "\(camera.name) @\(String(format: "0x%08X", camera.locationId))" : camera.name
+            return UvcCameraMenu(camera: camera, title: title)
+        }
+        rebuildMenu()
     }
 
     // MARK: - NSMenuDelegate (status-bar menu open/close tracking)

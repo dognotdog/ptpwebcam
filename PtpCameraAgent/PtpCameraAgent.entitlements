@@ -30,6 +30,13 @@
 		<string>$(TeamIdentifierPrefix)org.ptpwebcam.PtpWebcamApp.CameraExtension</string>
 	</array>
 
+	<!-- For the controls of UVC cameras, which the agent sends itself (see
+	     UvcControlInterface.m). Without this entitlement the sandbox
+	     refuses access to their USB control interface. PTP cameras don't
+	     need it here: the extension talks to those. -->
+	<key>com.apple.security.device.usb</key>
+	<true/>
+
 	<!-- This agent intentionally has NO `automation.apple-events`
 	     entitlement. The "Camera busy" UI is purely informative — we
 	     list the apps holding the camera and let the user quit them

@@ -90,6 +90,33 @@ private class PreviewView: NSView {
 private let previewLogger = Logger(subsystem: "org.ptpwebcam.PtpWebcamApp", category: "CameraPreview")
 private func log(_ msg: String) { previewLogger.fault("\(msg, privacy: .public)") }
 
+/// Identifies a UVC camera, whose video comes from macOS rather than from our
+/// extension. Its `AVCaptureDevice.uniqueID` is a hex number made of the USB
+/// location (upper 32 bits), vendor ID and product ID (16 bits each).
+struct UvcCaptureId: Hashable {
+    let value: UInt64
+
+    init?(hex: String) {
+        guard let value = UInt64(hex, radix: 16) else { return nil }
+        self.value = value
+    }
+
+    init?(device: AVCaptureDevice) {
+        guard device.uniqueID.hasPrefix("0x") else { return nil }
+        self.init(hex: String(device.uniqueID.dropFirst(2)))
+    }
+
+    /// The camera with this ID. If it isn't there, the only connected camera of
+    /// the same model, which is what a camera moved to another port looks like.
+    func device(in devices: [AVCaptureDevice]) -> AVCaptureDevice? {
+        if let exact = devices.first(where: { UvcCaptureId(device: $0) == self }) { return exact }
+        let sameModel = devices.filter {
+            UvcCaptureId(device: $0).map { UInt32(truncatingIfNeeded: $0.value) } == UInt32(truncatingIfNeeded: value)
+        }
+        return sameModel.count == 1 ? sameModel[0] : nil
+    }
+}
+
 /// View-model for the preview HUD overlay. Lives as long as the
 /// `CameraPreviewWindowController` and feeds the SwiftUI `PreviewHud`
 /// the current camera + visibility toggle. Keeping this as a tiny
@@ -104,6 +131,10 @@ final class PreviewHudViewModel: ObservableObject {
     /// fallback) and avoids stale references when the camera
     /// disconnects and reconnects with a different cameraId.
     let cameraName: String
+    /// UVC cameras aren't in `CameraPropertyStore`; whether one is there comes
+    /// from AVFoundation, through `isUvcConnected`.
+    let isUvc: Bool
+    @Published var isUvcConnected = true
     @Published var visible: Bool
     /// Republishes the `CameraPropertyStore.shared.cameras` change
     /// stream so SwiftUI re-renders the chips whenever the agent
@@ -114,8 +145,9 @@ final class PreviewHudViewModel: ObservableObject {
 
     private var subscription: AnyCancellable?
 
-    init(cameraName: String, initiallyVisible: Bool) {
+    init(cameraName: String, isUvc: Bool, initiallyVisible: Bool) {
         self.cameraName = cameraName
+        self.isUvc = isUvc
         self.visible = initiallyVisible
         subscription = CameraPropertyStore.shared.$cameras
             .receive(on: DispatchQueue.main)
@@ -140,7 +172,9 @@ private struct PreviewHudContainer: View {
         // `camerasSnapshot` publisher rebuilds the body on
         // every store update, so the connected/disconnected
         // flip animates smoothly with the publish.
-        let camera = CameraPropertyStore.shared.camera(matchingName: viewModel.cameraName)
+        let camera = viewModel.isUvc
+            ? nil : CameraPropertyStore.shared.camera(matchingName: viewModel.cameraName)
+        let isConnected = viewModel.isUvc ? viewModel.isUvcConnected : camera != nil
         ZStack {
             // HUD stays in the tree even while disconnected so its
             // chip state survives the round trip — `PreviewHud`
@@ -152,7 +186,7 @@ private struct PreviewHudContainer: View {
                 layout: .default,
                 visible: viewModel.visible,
                 cameraName: viewModel.cameraName)
-            if camera == nil {
+            if !isConnected {
                 CameraDisconnectedOverlay()
             }
         }
@@ -251,6 +285,8 @@ private struct CameraDisconnectedOverlay: View {
 class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let captureSession = AVCaptureSession()
     private let cameraName: String
+    /// Set for a UVC camera, which is found by this ID instead of by name.
+    private let uvcId: UvcCaptureId?
     private var videoOutput: AVCaptureVideoDataOutput?
     private var aspectSet = false
     var onClose: (() -> Void)?
@@ -268,6 +304,8 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
     /// subscription that drives reconnect-rebind. Held strong so
     /// the subscription survives for the controller's lifetime.
     private var camerasSubscription: AnyCancellable?
+    /// AVFoundation's connect and disconnect observers, for a UVC camera.
+    private var deviceObservers: [NSObjectProtocol] = []
     /// Last-observed presence of the matching camera in
     /// `CameraPropertyStore`. Tracked so we only react to actual
     /// transitions; every property publish would otherwise trigger
@@ -303,8 +341,9 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
     /// genuinely-gone camera forever.
     private static let maxRebindRetries = 8
 
-    init(cameraName: String) {
+    init(cameraName: String, uvcId: UvcCaptureId? = nil) {
         self.cameraName = cameraName
+        self.uvcId = uvcId
         // Borderless-look preview window: keep the standard
         // `.titled` style mask (so the window still gets a
         // traffic-light button cluster and standard
@@ -391,7 +430,7 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
         // on first open (per the design discussion) so users
         // discover the feature immediately rather than having to
         // find it.
-        let hudVM = PreviewHudViewModel(cameraName: cameraName, initiallyVisible: true)
+        let hudVM = PreviewHudViewModel(cameraName: cameraName, isUvc: uvcId != nil, initiallyVisible: true)
         self.hudViewModel = hudVM
         let hudHost = NSHostingView(rootView: PreviewHudContainer(viewModel: hudVM))
         hudHost.autoresizingMask = [.width, .height]
@@ -456,6 +495,7 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
     /// after `rebindSettleDelay` to let AVCaptureDevice registration
     /// catch up.
     private func observeCameraPresence() {
+        guard uvcId == nil else { return observeUvcPresence() }
         // Seed the last-known state to "present" if a match
         // already exists at subscription time — otherwise the
         // first publish during initial bind would be misread as
@@ -467,6 +507,27 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
             .sink { [weak self] cameras in
                 self?.handleCamerasChange(cameras)
             }
+    }
+
+    /// The same for a UVC camera, which AVFoundation reports itself.
+    private func observeUvcPresence() {
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            deviceObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
+                [weak self] _ in self?.updateUvcPresence()
+            })
+        }
+    }
+
+    private func updateUvcPresence() {
+        guard let hudViewModel else { return }
+        let isPresent = findCaptureDevice() != nil
+        guard isPresent != hudViewModel.isUvcConnected else { return }
+        hudViewModel.isUvcConnected = isPresent
+        log("CameraPreview: '\(cameraName)' \(isPresent ? "reappeared — scheduling rebind" : "disappeared")")
+        if isPresent {
+            rebindRetryAttempt = 0
+            scheduleRebind()
+        }
     }
 
     /// Find the ExtCamera that backs this preview, if any. Uses the
@@ -524,6 +585,22 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func findCaptureDevice() -> AVCaptureDevice? {
+        var deviceTypes: [AVCaptureDevice.DeviceType] = [.externalUnknown, .builtInWideAngleCamera]
+        if #available(macOS 14.0, *) { deviceTypes.append(.external) }
+        let devices = AVCaptureDevice.DiscoverySession(
+            deviceTypes: deviceTypes,
+            mediaType: .video,
+            position: .unspecified).devices
+        log("CameraPreview: \(devices.count) device(s): \(devices.map(\.localizedName).joined(separator: ", "))")
+
+        if let uvcId { return uvcId.device(in: devices) }
+        return devices.first(where: { $0.localizedName == cameraName })
+            ?? devices.first(where: {
+                $0.localizedName.contains(cameraName) || cameraName.contains($0.localizedName)
+            })
+    }
+
     /// Locate the AVCaptureDevice matching our camera name and
     /// swap it into `captureSession` as the current input. Safe to
     /// call multiple times: existing inputs are removed inside the
@@ -531,19 +608,8 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
     /// transaction, so the swap is atomic and the previewLayer
     /// keeps its surface across the switch.
     private func attemptBindCaptureDevice() {
-        var deviceTypes: [AVCaptureDevice.DeviceType] = [.externalUnknown, .builtInWideAngleCamera]
-        if #available(macOS 14.0, *) { deviceTypes.append(.external) }
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: deviceTypes,
-            mediaType: .video,
-            position: .unspecified)
-        let allDevices = discovery.devices
-        log("CameraPreview: \(allDevices.count) device(s): \(allDevices.map(\.localizedName).joined(separator: ", "))")
-
-        guard let device = allDevices.first(where: { $0.localizedName == cameraName })
-                        ?? allDevices.first(where: {
-                            $0.localizedName.contains(cameraName) || cameraName.contains($0.localizedName)
-                        }) else {
+        guard let device = findCaptureDevice() else {
+            if uvcId != nil { hudViewModel?.isUvcConnected = false }
             // Retry with linear backoff. The two scenarios that
             // hit this branch:
             //   1. Camera physically absent — store presence
@@ -568,6 +634,7 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
             }
             return
         }
+        if uvcId != nil { hudViewModel?.isUvcConnected = true }
         log("CameraPreview: matched '\(device.localizedName)' uid=\(device.uniqueID)")
 
         guard let input = try? AVCaptureDeviceInput(device: device) else {
@@ -642,6 +709,8 @@ class CameraPreviewWindowController: NSWindowController, NSWindowDelegate, AVCap
 
     func windowWillClose(_ notification: Notification) {
         captureSession.stopRunning()
+        deviceObservers.forEach(NotificationCenter.default.removeObserver)
+        deviceObservers = []
         onClose?()
     }
 }
